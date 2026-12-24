@@ -1,0 +1,1028 @@
+package com.glyphrstudio.mobile.core
+
+import com.glyphrstudio.mobile.core.geometry.BezierMath
+import com.glyphrstudio.mobile.core.geometry.GlyphHistory
+import com.glyphrstudio.mobile.core.geometry.HitTesting
+import com.glyphrstudio.mobile.core.geometry.ShapeOps
+import com.glyphrstudio.mobile.core.geometry.ShapeResolver
+import com.glyphrstudio.mobile.core.geometry.Snapping
+import com.glyphrstudio.mobile.core.geometry.Vec2
+import com.glyphrstudio.mobile.core.model.CharacterRangeData
+import com.glyphrstudio.mobile.core.model.ComponentInstanceData
+import com.glyphrstudio.mobile.core.model.ContextualRuleData
+import com.glyphrstudio.mobile.core.model.GlyphData
+import com.glyphrstudio.mobile.core.model.GlyphrProject
+import com.glyphrstudio.mobile.core.model.Gs2Json
+import com.glyphrstudio.mobile.core.model.JoiningType
+import com.glyphrstudio.mobile.core.model.NeographyData
+import com.glyphrstudio.mobile.core.model.NeographyPresets
+import com.glyphrstudio.mobile.core.model.PositionalRuleData
+import com.glyphrstudio.mobile.core.model.WritingDirection
+import com.glyphrstudio.mobile.core.shaper.ScriptShaper
+import com.glyphrstudio.mobile.core.validation.PreflightValidator
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CoreEngineTest {
+
+    @Test
+    fun gs2RoundTripPreservesHexRangesAndNeographyAndExtras() {
+        val raw = """
+            {
+              "settings": {
+                "project": {
+                  "name": "HlewegastizTest",
+                  "characterRanges": [{"name":"Basic Latin","begin":"0x20","end":"0x7F"}]
+                },
+                "font": {"family":"Hlewegastiz","upm":2048,"ascent":1550,"descent":-440}
+              },
+              "glyphs": {
+                "glyph-0x41": {"id":"glyph-0x41"},
+                "glyph-0x50": {
+                  "id":"glyph-0x50",
+                  "advanceWidth":320,
+                  "shapes":[{"name":"P1","pathPoints":[
+                    {"type":"corner","p":{"coord":{"x":0,"y":0}},"h1":{"coord":{"x":-10,"y":0},"use":false},"h2":{"coord":{"x":10,"y":0},"use":false}},
+                    {"type":"symmetric","p":{"coord":{"x":100,"y":200}},"h1":{"coord":{"x":80,"y":200}},"h2":{"coord":{"x":120,"y":200}}}
+                  ]}]
+                }
+              },
+              "unknownFutureKey": {"hello":"world"}
+            }
+        """.trimIndent()
+
+        val decoded = Gs2Json.decode(raw)
+        assertEquals(0x20, decoded.settings.project.characterRanges.first().begin)
+        assertEquals(0x7F, decoded.settings.project.characterRanges.first().end)
+        assertEquals(2, decoded.glyphs.size)
+        assertTrue(decoded.extras.containsKey("unknownFutureKey"))
+
+        val updated = decoded.copy(
+            neography = NeographyData(
+                writingDirection = WritingDirection.RTL,
+                scriptType = "abjad",
+                classes = mapOf("vowels" to listOf(0x61, 0x65)),
+                joiningTypes = mapOf("0x628" to JoiningType.RIGHT)
+            )
+        )
+        val encoded = Gs2Json.encode(updated)
+        val reloaded = Gs2Json.decode(encoded)
+        assertEquals(WritingDirection.RTL, reloaded.neography.writingDirection)
+        assertEquals(listOf(0x61, 0x65), reloaded.neography.classes["vowels"])
+        assertEquals(JoiningType.RIGHT, reloaded.neography.joiningTypes["0x628"])
+        assertTrue(reloaded.extras.containsKey("unknownFutureKey"))
+    }
+
+    @Test
+    fun geometryBoundsSplitHitTestSnapAndHistoryWork() {
+        val rect = ShapeOps.makeRectangle(0.0, 0.0, 200.0, 400.0)
+        val b = BezierMath.pathBounds(rect)!!
+        assertEquals(200.0, b.width, 0.01)
+        assertEquals(400.0, b.height, 0.01)
+
+        val split = BezierMath.insertPointOnSegment(rect, 0, 0.5)
+        assertEquals(5, split.pathPoints.size)
+
+        val glyph = GlyphData(id = "glyph-0x41", shapes = listOf(rect))
+        val hitTouch = HitTesting.findControlPoint(glyph, Vec2(10.0, 8.0), zoomPxPerFontUnit = 1.0, isStylus = false)
+        assertNotNull(hitTouch)
+        val missStylus = HitTesting.findControlPoint(glyph, Vec2(40.0, 40.0), zoomPxPerFontUnit = 1.0, isStylus = true)
+        assertEquals(null, missStylus)
+
+        val snap = Snapping.snap(Vec2(98.0, 103.0), gridStep = 50.0, snapToGrid = true)
+        assertEquals(100.0, snap.point.x, 0.001)
+        assertEquals(100.0, snap.point.y, 0.001)
+
+        val history = GlyphHistory(maxEntries = 3)
+        history.push(glyph)
+        val g2 = glyph.copy(advanceWidth = 600.0)
+        history.push(g2)
+        val undone = history.undo(glyph.copy(advanceWidth = 700.0))
+        assertEquals(600.0, undone?.advanceWidth)
+        assertTrue(history.canRedo)
+    }
+
+    @Test
+    fun shaperHandlesSmpLigaturesJoiningOrderAndDirections() {
+        val cp1 = 0xF0001
+        val cp2 = 0xF0002
+        val base = GlyphrProject.fromTemplate("Test", NeographyPresets.SCRIPT_TEMPLATES[1])
+        val project = base.copy(
+            ligatures = mapOf(
+                "liga-smp" to GlyphData(id = "liga-smp", advanceWidth = 700.0, gsub = listOf(cp1, cp2))
+            ),
+            positionalAlternatives = mapOf(
+                "pos-s-init" to GlyphData(id = "pos-s-init", positional = PositionalRuleData(0x73, "initial")),
+                "pos-s-fina" to GlyphData(id = "pos-s-fina", positional = PositionalRuleData(0x73, "final"))
+            ),
+            contextualAlternatives = mapOf(
+                "calt-e-1" to GlyphData(id = "calt-e-1", contextual = ContextualRuleData(0x65, backtrack = listOf(0x64))),
+                "calt-e-2" to GlyphData(id = "calt-e-2", contextual = ContextualRuleData(0x65, backtrack = listOf(0x64)))
+            ),
+            neography = NeographyData(
+                writingDirection = WritingDirection.RTL,
+                shapingOrder = listOf("calt", "pos", "liga"),
+                caltOrder = listOf("calt-e-2", "calt-e-1")
+            )
+        )
+
+        val smpText = String(Character.toChars(cp1)) + String(Character.toChars(cp2))
+        val (smpLine, _) = ScriptShaper.shapeLine(smpText, project)
+        assertEquals(listOf("liga-smp"), smpLine.map { it.tokenId })
+
+        val (caltLine, _) = ScriptShaper.shapeLine("de", project)
+        assertEquals("calt-e-2", caltLine[1].tokenId)
+
+        val (posLine, _) = ScriptShaper.shapeLine("sa as.", project)
+        assertEquals("pos-s-init", posLine[0].tokenId)
+        assertEquals("pos-s-fina", posLine[4].tokenId)
+
+        val (lines, _) = ScriptShaper.shapeText("ab\ncd", project)
+        assertEquals(listOf("b", "a"), lines[0].map { it.tokenId })
+        assertEquals(listOf("d", "c"), lines[1].map { it.tokenId })
+    }
+
+    @Test
+    fun gs2ImportNormalizesIdsAliasesBomsNullsAndComponents() {
+        val raw = "\uFEFF" + """
+            {
+              "settings": { "project": { "name": "Quirky", "characterRanges": [] } },
+              "glyphs": {
+                "glyph-0x004f": {
+                  "advanceWidth": null,
+                  "shapes": [
+                    { "link": "comp-rad", "translateX": 50, "translateY": 20 }
+                  ]
+                },
+                "glyph-0x61": {
+                  "id": "glyph-0x61",
+                  "shapes": [
+                    { "name": "P", "pathPoints": [
+                      { "p": { "x": 0, "y": 0 }, "h1": null, "h2": null },
+                      { "p": { "x": 100, "y": 100 } }
+                    ]}
+                  ]
+                }
+              },
+              "components": {
+                "comp-rad": {
+                  "name": "Rad",
+                  "shapes": [
+                    { "name": "Rect", "pathPoints": [
+                      { "type": "corner", "p": { "coord": { "x": 0, "y": 0 } } },
+                      { "type": "corner", "p": { "coord": { "x": 40, "y": 0 } } },
+                      { "type": "corner", "p": { "coord": { "x": 40, "y": 80 } } }
+                    ]}
+                  ]
+                }
+              },
+              "ligatures": {
+                "liga-p-0x27": { "gsub": ["0x70", "0x27"], "shapes": [] },
+                "liga-a-b": { "shapes": [] }
+              },
+              "contextualAlternates": {
+                "calt-0x41-1": { "shapes": [] }
+              },
+              "neography": { "writingDirection": "boustrophedon" }
+            }
+        """.trimIndent()
+
+        val proj = Gs2Json.decode(raw)
+        assertEquals(WritingDirection.LTR, proj.neography.writingDirection)
+        assertNotNull(proj.glyphs["glyph-0x4F"])
+        assertNotNull(proj.glyphs["glyph-0x61"])
+        assertEquals(2, proj.glyphs["glyph-0x61"]?.shapes?.firstOrNull()?.let { (it as com.glyphrstudio.mobile.core.model.PathData).pathPoints.size })
+        assertEquals(listOf(0x70, 0x27), proj.ligatures["liga-p-0x27"]?.gsub)
+        assertEquals(listOf('a'.code, 'b'.code), proj.ligatures["liga-a-b"]?.gsub)
+        assertEquals(0x41, proj.contextualAlternatives["calt-0x41-1"]?.contextual?.target)
+
+        val resolved = ShapeResolver.resolvePaths(proj.glyphs["glyph-0x4F"]!!, proj)
+        assertEquals(1, resolved.size)
+        val bounds = BezierMath.pathsBounds(resolved)!!
+        assertEquals(50.0, bounds.minX, 0.01)
+        assertEquals(20.0, bounds.minY, 0.01)
+
+        // Cycle protection
+        val cyclic = proj.copy(
+            components = mapOf(
+                "comp-a" to GlyphData(id = "comp-a", shapes = listOf(ComponentInstanceData(link = "comp-b"))),
+                "comp-b" to GlyphData(id = "comp-b", shapes = listOf(ComponentInstanceData(link = "comp-a")))
+            )
+        )
+        assertTrue(ShapeResolver.resolvePaths(cyclic.components["comp-a"]!!, cyclic).isEmpty())
+    }
+
+    @Test
+    fun preflightFlagsEmptyProjectAndDegeneratePaths() {
+        val proj = GlyphrProject.fromTemplate("Empty", NeographyPresets.SCRIPT_TEMPLATES[0])
+        val checks = PreflightValidator.validate(proj)
+        assertFalse(checks.first { it.id == "drawn" }.ok)
+        assertTrue(checks.first { it.id == "ranges" }.ok)
+    }
+
+    @Test
+    fun realWorldHlewegastizRangeAndShapesParseCleanly() {
+        val stream = javaClass.classLoader.getResourceAsStream("hlewegastiz.gs2") ?: return
+        val raw = stream.bufferedReader().use { it.readText() }
+        val proj = Gs2Json.decode(raw)
+        assertEquals("Hlewegastiz", proj.settings.project.name)
+        assertEquals(23, proj.glyphs.size)
+        assertEquals(21, proj.totalDrawnGlyphs)
+        assertEquals(6, proj.ligatures.size)
+        assertTrue(proj.glyphs.values.all { g ->
+            g.shapes.all { s -> s !is com.glyphrstudio.mobile.core.model.PathData || s.pathPoints.size >= 2 }
+        })
+    }
+
+    @Test
+    fun fontFluxJsonImporterHandlesCommandAndTrueTypeContoursAndKerning() {
+        val sample = """
+            {
+              "family": "ImportedSans",
+              "styleName": "Regular",
+              "unitsPerEm": 1000,
+              "ascender": 800,
+              "descender": -200,
+              "glyphs": [
+                {
+                  "name": ".notdef",
+                  "unicode": 0,
+                  "advanceWidth": 500,
+                  "contours": []
+                },
+                {
+                  "name": "A",
+                  "unicode": 65,
+                  "advanceWidth": 600,
+                  "contours": [[
+                    {"type":"M","x":0,"y":0},
+                    {"type":"Q","x1":150,"y1":500,"x":300,"y":700},
+                    {"type":"L","x":600,"y":0},
+                    {"type":"Z"}
+                  ]]
+                },
+                {
+                  "name": "V",
+                  "unicode": 86,
+                  "advanceWidth": 600,
+                  "contours": [[
+                    {"x":0,"y":700,"onCurve":true},
+                    {"x":300,"y":0,"onCurve":false},
+                    {"x":600,"y":700,"onCurve":true}
+                  ]]
+                }
+              ],
+              "kerning": [{"left":"A","right":"V","value":-45}]
+            }
+        """.trimIndent()
+
+        val proj = com.glyphrstudio.mobile.core.fontio.FontFluxJsonImporter.toProject(sample, "ttf")
+        assertEquals("ImportedSans", proj.settings.font.family)
+        assertEquals(2, proj.totalDrawnGlyphs)
+        val glyphA = proj.getGlyphByCodePoint(65)!!
+        val pathA = glyphA.shapes.first() as com.glyphrstudio.mobile.core.model.PathData
+        assertEquals(3, pathA.pathPoints.size)
+        assertTrue(pathA.pathPoints[0].h2.use)
+        val glyphV = proj.getGlyphByCodePoint(86)!!
+        assertEquals(1, glyphV.shapes.size)
+        assertEquals(1, proj.kerning.size)
+        assertEquals(-45.0, proj.kerning.values.first().value, 0.01)
+    }
+
+    @Test
+    fun moveControlPointPreservesFlatAndSymmetricHandles() {
+        val sym = com.glyphrstudio.mobile.core.model.PathPointData(
+            type = "symmetric",
+            p = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(100.0, 100.0), use = true),
+            h1 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(60.0, 100.0), use = true),
+            h2 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(140.0, 100.0), use = true)
+        )
+        val movedSym = ShapeOps.moveControlPoint(sym, com.glyphrstudio.mobile.core.geometry.ControlKind.H1, Vec2(100.0, 150.0))
+        assertEquals(100.0, movedSym.h2.coord.x, 0.01)
+        assertEquals(50.0, movedSym.h2.coord.y, 0.01)
+
+        val flat = sym.copy(type = "flat")
+        val movedFlat = ShapeOps.moveControlPoint(flat, com.glyphrstudio.mobile.core.geometry.ControlKind.H1, Vec2(100.0, 200.0))
+        // Opposite handle keeps original length (40) along opposite vector (0, -1) -> (100, 60)
+        assertEquals(100.0, movedFlat.h2.coord.x, 0.01)
+        assertEquals(60.0, movedFlat.h2.coord.y, 0.01)
+
+        // Move P shifts H1 & H2
+        val movedP = ShapeOps.moveControlPoint(sym, com.glyphrstudio.mobile.core.geometry.ControlKind.P, Vec2(110.0, 120.0))
+        assertEquals(70.0, movedP.h1.coord.x, 0.01)
+        assertEquals(120.0, movedP.h1.coord.y, 0.01)
+        assertEquals(150.0, movedP.h2.coord.x, 0.01)
+        assertEquals(120.0, movedP.h2.coord.y, 0.01)
+    }
+
+    @Test
+    fun unicodeBlocksCatalogContainsAndSearchesStandardBlocks() {
+        assertTrue(com.glyphrstudio.mobile.core.model.UnicodeBlocks.all.size >= 300)
+        assertTrue(com.glyphrstudio.mobile.core.model.UnicodeBlocks.search("arabic").isNotEmpty())
+        assertTrue(com.glyphrstudio.mobile.core.model.UnicodeBlocks.search("0xE000").any { it.begin == 0xE000 })
+        assertTrue(com.glyphrstudio.mobile.core.model.UnicodeBlocks.search("", onlyPua = true).isNotEmpty())
+    }
+
+    @Test
+    fun shapeResolverDetectsComponentCycles() {
+        val base = GlyphrProject.fromTemplate("Cyc", NeographyPresets.SCRIPT_TEMPLATES[0])
+        val proj = base.copy(
+            components = mapOf(
+                "comp-a" to GlyphData(id = "comp-a", shapes = listOf(ComponentInstanceData(link = "comp-b"))),
+                "comp-b" to GlyphData(id = "comp-b")
+            )
+        )
+        assertTrue(ShapeResolver.wouldCreateCycle("comp-b", "comp-a", proj))
+        assertTrue(ShapeResolver.wouldCreateCycle("comp-a", "comp-a", proj))
+        assertFalse(ShapeResolver.wouldCreateCycle("glyph-0x41", "comp-a", proj))
+    }
+
+    @Test
+    fun shapeResolverCollectsDirectAndTransitiveDependents() {
+        val base = GlyphrProject.fromTemplate("Deps", NeographyPresets.SCRIPT_TEMPLATES[0])
+        val proj = base.copy(
+            components = mapOf(
+                "comp-root" to GlyphData(id = "comp-root", shapes = listOf(ShapeOps.makeRectangle(0.0, 0.0, 40.0, 40.0))),
+                "comp-mid" to GlyphData(id = "comp-mid", shapes = listOf(ComponentInstanceData(link = "comp-root")))
+            ),
+            glyphs = mapOf(
+                "glyph-0x41" to GlyphData(id = "glyph-0x41", shapes = listOf(ComponentInstanceData(link = "comp-mid"))),
+                "glyph-0x42" to GlyphData(id = "glyph-0x42", shapes = listOf(ComponentInstanceData(link = "comp-root"))),
+                "glyph-0x43" to GlyphData(id = "glyph-0x43", shapes = listOf(ShapeOps.makeRectangle(0.0, 0.0, 40.0, 40.0)))
+            )
+        )
+        val deps = ShapeResolver.collectDependentIds("comp-root", proj)
+        assertEquals(setOf("comp-root", "comp-mid", "glyph-0x41", "glyph-0x42"), deps)
+        assertFalse("glyph-0x43" in deps)
+    }
+
+    @Test
+    fun componentStandardAndKeepStrokeScalingReflectSourceChanges() {
+        // Square ring ("O"): outer 400x400 CCW, inner 280x280 CW -> 60-unit stems
+        val outer = ShapeOps.makeRectangle(0.0, 0.0, 400.0, 400.0, "Outer")
+        val inner = ShapeOps.reverseWinding(ShapeOps.makeRectangle(60.0, 60.0, 280.0, 280.0, "Inner"))
+        val comp = GlyphData(id = "comp-ring", shapes = listOf(outer, inner))
+        val stdInst = ComponentInstanceData(
+            name = "StdSmall",
+            link = "comp-ring",
+            scaleX = 0.6,
+            scaleY = 0.6,
+            scaleAnchor = com.glyphrstudio.mobile.core.model.ScaleAnchor.BASELINE,
+            keepStrokeWidth = false
+        )
+        val lockInst = stdInst.copy(name = "LockSmall", keepStrokeWidth = true)
+        val proj = GlyphrProject.fromTemplate("Scale", NeographyPresets.SCRIPT_TEMPLATES[0]).copy(
+            components = mapOf("comp-ring" to comp)
+        )
+
+        val stdPaths = ShapeResolver.resolveComponentInstance(stdInst, proj)
+        val stdOuter = BezierMath.pathBounds(stdPaths[0])!!
+        val stdInner = BezierMath.pathBounds(stdPaths[1])!!
+        val stdStem = stdInner.minX - stdOuter.minX
+        assertEquals(240.0, stdOuter.width, 0.5)
+        assertEquals(36.0, stdStem, 0.5)
+
+        val lockPaths = ShapeResolver.resolveComponentInstance(lockInst, proj)
+        val lockSorted = lockPaths.sortedByDescending { kotlin.math.abs(testSignedArea(it)) }
+        val lockOuter = BezierMath.pathBounds(lockSorted[0])!!
+        val lockInner = BezierMath.pathBounds(lockSorted[1])!!
+        val lockStem = lockInner.minX - lockOuter.minX
+        assertEquals(60.0, lockStem, 3.0)
+        assertEquals(0.0, lockOuter.minY, 0.5)
+
+        // When source grows wider, parametric resized instance reflects the updated width scaled
+        val widerOuter = ShapeOps.makeRectangle(0.0, 0.0, 500.0, 400.0, "Outer")
+        val updatedProj = proj.copy(components = mapOf("comp-ring" to comp.copy(shapes = listOf(widerOuter, inner))))
+        val updatedStdOuter = BezierMath.pathBounds(ShapeResolver.resolveComponentInstance(stdInst, updatedProj)[0])!!
+        assertEquals(300.0, updatedStdOuter.width, 0.5)
+
+        // Single tall vertical bar keeps its stroke width when scaled down with keepStrokeWidth = true
+        val bar = listOf(ShapeOps.makeRectangle(0.0, 0.0, 100.0, 500.0, "Bar"))
+        val lockBar = BezierMath.pathsBounds(
+            ShapeOps.scalePaths(bar, 0.6, 0.6, com.glyphrstudio.mobile.core.model.ScaleAnchor.BASELINE, keepStrokeWidth = true)
+        )!!
+        assertEquals(100.0, lockBar.width, 3.0)
+        assertEquals(300.0, lockBar.height, 1.0)
+
+        // Legacy .gs2 relativeScale=true migrates cleanly to keepStrokeWidth=true
+        val legacyJson = """
+            {"settings":{"font":{"name":"Legacy"}},"glyphs":{"0x41":{"shapes":[
+                {"link":"comp-ring","scaleX":0.6,"scaleY":0.6,"relativeScale":true,"strokeKeep":0.85}
+            ]}}}
+        """.trimIndent()
+        val migrated = com.glyphrstudio.mobile.core.model.Gs2Json.decode(legacyJson)
+        val migratedInst = migrated.getGlyphByCodePoint(0x41)!!.shapes[0] as ComponentInstanceData
+        assertTrue(migratedInst.keepStrokeWidth)
+    }
+
+    private fun testSignedArea(path: com.glyphrstudio.mobile.core.model.PathData): Double {
+        val pts = path.pathPoints
+        if (pts.size < 2) return 0.0
+        val poly = mutableListOf<Vec2>()
+        for (i in pts.indices) {
+            val a = pts[i]
+            val b = pts[(i + 1) % pts.size]
+            val p0 = Vec2(a.p.coord.x, a.p.coord.y)
+            val p3 = Vec2(b.p.coord.x, b.p.coord.y)
+            if (!a.h2.use && !b.h1.use) {
+                poly.add(p0)
+            } else {
+                val p1 = Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord))
+                val p2 = Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord))
+                for (s in 0 until 12) poly.add(BezierMath.evalCubic(p0, p1, p2, p3, s / 12.0))
+            }
+        }
+        var sum = 0.0
+        for (i in poly.indices) {
+            val a = poly[i]
+            val b = poly[(i + 1) % poly.size]
+            sum += a.x * b.y - b.x * a.y
+        }
+        return sum * 0.5
+    }
+
+    private fun hasSelfIntersection(path: com.glyphrstudio.mobile.core.model.PathData): Boolean {
+        val pts = path.pathPoints
+        if (pts.size < 3) return false
+        val poly = mutableListOf<Vec2>()
+        for (i in pts.indices) {
+            val a = pts[i]
+            val b = pts[(i + 1) % pts.size]
+            val p0 = Vec2(a.p.coord.x, a.p.coord.y)
+            val p3 = Vec2(b.p.coord.x, b.p.coord.y)
+            if (!a.h2.use && !b.h1.use) {
+                if (poly.isEmpty() || p0.distanceTo(poly.last()) > 1e-3) poly.add(p0)
+            } else {
+                val p1 = Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord))
+                val p2 = Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord))
+                for (s in 0 until 16) {
+                    val v = BezierMath.evalCubic(p0, p1, p2, p3, s / 16.0)
+                    if (poly.isEmpty() || v.distanceTo(poly.last()) > 1e-3) poly.add(v)
+                }
+            }
+        }
+        if (poly.size < 4) return false
+        fun segCross(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2): Boolean {
+            val r = a2 - a1; val s = b2 - b1
+            val denom = r.x * s.y - r.y * s.x
+            if (kotlin.math.abs(denom) < 1e-7) return false
+            val qmp = b1 - a1
+            val t = (qmp.x * s.y - qmp.y * s.x) / denom
+            val u = (qmp.x * r.y - qmp.y * r.x) / denom
+            return t > 1e-3 && t < 1.0 - 1e-3 && u > 1e-3 && u < 1.0 - 1e-3
+        }
+        val n = poly.size
+        for (i in 0 until n) {
+            for (j in i + 2 until n) {
+                if (i == 0 && j == n - 1) continue
+                if (segCross(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n])) return true
+            }
+        }
+        return false
+    }
+
+    private fun hasNoBadCoords(path: com.glyphrstudio.mobile.core.model.PathData): Boolean =
+        path.pathPoints.all { pt ->
+            pt.p.coord.x.isFinite() && pt.p.coord.y.isFinite() &&
+                pt.h1.coord.x.isFinite() && pt.h1.coord.y.isFinite() &&
+                pt.h2.coord.x.isFinite() && pt.h2.coord.y.isFinite()
+        }
+
+    @Test
+    fun normalScaleKeepStrokeWidthPreservesRingAndOvalCleanly() {
+        val sqRing = listOf(
+            ShapeOps.makeRectangle(0.0, 0.0, 400.0, 400.0, "Outer"),
+            ShapeOps.reverseWinding(ShapeOps.makeRectangle(60.0, 60.0, 280.0, 280.0, "Inner"))
+        )
+        val ovalRing = listOf(
+            ShapeOps.makeOval(0.0, 0.0, 400.0, 400.0, "Outer"),
+            ShapeOps.reverseWinding(ShapeOps.makeOval(60.0, 60.0, 280.0, 280.0, "Inner"))
+        )
+
+        for ((label, ring) in listOf("square" to sqRing, "oval" to ovalRing)) {
+            for (s in listOf(0.6, 1.5)) {
+                val res = ShapeOps.scalePaths(
+                    ring,
+                    s,
+                    s,
+                    com.glyphrstudio.mobile.core.model.ScaleAnchor.CENTER,
+                    keepStrokeWidth = true
+                )
+                assertEquals("$label ring@$s contour count", 2, res.size)
+                val sorted = res.sortedByDescending { kotlin.math.abs(testSignedArea(it)) }
+                val outer = sorted[0]
+                val inner = sorted[1]
+                assertTrue("$label outer bad coords@$s", hasNoBadCoords(outer))
+                assertTrue("$label inner bad coords@$s", hasNoBadCoords(inner))
+                assertFalse("$label outer self-intersects@$s", hasSelfIntersection(outer))
+                assertFalse("$label inner self-intersects@$s", hasSelfIntersection(inner))
+
+                val ob = BezierMath.pathBounds(outer)!!
+                val ib = BezierMath.pathBounds(inner)!!
+                val target = 400.0 * s
+                assertEquals("$label outer width@$s", target, ob.width, 3.0)
+                assertEquals("$label outer height@$s", target, ob.height, 3.0)
+                val stemL = ib.minX - ob.minX
+                val stemR = ob.maxX - ib.maxX
+                val stemB = ib.minY - ob.minY
+                val stemT = ob.maxY - ib.maxY
+                assertEquals("$label stemL@$s", 60.0, stemL, 3.0)
+                assertEquals("$label stemR@$s", 60.0, stemR, 3.0)
+                assertEquals("$label stemB@$s", 60.0, stemB, 3.0)
+                assertEquals("$label stemT@$s", 60.0, stemT, 3.0)
+            }
+        }
+    }
+
+    @Test
+    fun normalScaleKeepStrokeWidthHandlesConcaveRoundedCornersWithoutSpikes() {
+        val r = 20.0
+        val k = 0.5522847498 * r
+        val lShape = com.glyphrstudio.mobile.core.model.PathData(
+            name = "LFillet20",
+            pathPoints = listOf(
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(0.0, 0.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(360.0, 0.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(360.0, 80.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData(
+                    "corner",
+                    com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0 + r, 80.0)),
+                    h1 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0 + r, 80.0), use = false),
+                    h2 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0 + r - k, 80.0), use = true)
+                ),
+                com.glyphrstudio.mobile.core.model.PathPointData(
+                    "corner",
+                    com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 80.0 + r)),
+                    h1 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 80.0 + r - k), use = true),
+                    h2 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 80.0 + r), use = false)
+                ),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 360.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(0.0, 360.0)))
+            )
+        )
+        val res = ShapeOps.scalePaths(
+            listOf(lShape),
+            0.5,
+            0.5,
+            com.glyphrstudio.mobile.core.model.ScaleAnchor.BASELINE,
+            keepStrokeWidth = true
+        )
+        assertEquals(1, res.size)
+        val p = res.first()
+        assertTrue(hasNoBadCoords(p))
+        assertTrue("Expected positive area, got ${testSignedArea(p)}", testSignedArea(p) > 0.0)
+        assertFalse("Concave fillet produced self-intersection", hasSelfIntersection(p))
+        val b = BezierMath.pathBounds(p)!!
+        assertEquals(180.0, b.width, 3.0)
+        assertEquals(180.0, b.height, 3.0)
+    }
+
+    @Test
+    fun normalScaleKeepStrokeWidthHandlesFlippedLinkedComponent() {
+        val k = 0.5522847498 * 20.0
+        val lShape = com.glyphrstudio.mobile.core.model.PathData(
+            name = "LComp",
+            pathPoints = listOf(
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(0.0, 0.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(360.0, 0.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(360.0, 80.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData(
+                    "corner",
+                    com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(100.0, 80.0)),
+                    h1 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(100.0, 80.0), use = false),
+                    h2 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(100.0 - k, 80.0), use = true)
+                ),
+                com.glyphrstudio.mobile.core.model.PathPointData(
+                    "corner",
+                    com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 100.0)),
+                    h1 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 100.0 - k), use = true),
+                    h2 = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 100.0), use = false)
+                ),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(80.0, 360.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData("corner", com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(0.0, 360.0)))
+            )
+        )
+        val comp = GlyphData(id = "comp-l", shapes = listOf(lShape))
+        val proj = GlyphrProject.fromTemplate("Flip", NeographyPresets.SCRIPT_TEMPLATES[0]).copy(
+            components = mapOf("comp-l" to comp)
+        )
+        val unflipped = ShapeResolver.resolveComponentInstance(
+            ComponentInstanceData(link = "comp-l", scaleX = 0.6, scaleY = 0.6, keepStrokeWidth = true),
+            proj
+        ).first()
+        val flipped = ShapeResolver.resolveComponentInstance(
+            ComponentInstanceData(link = "comp-l", isFlippedEW = true, scaleX = 0.6, scaleY = 0.6, keepStrokeWidth = true),
+            proj
+        ).first()
+
+        assertTrue(hasNoBadCoords(flipped))
+        assertFalse(hasSelfIntersection(flipped))
+        val bu = BezierMath.pathBounds(unflipped)!!
+        val bf = BezierMath.pathBounds(flipped)!!
+        assertEquals(bu.width, bf.width, 1.0)
+        assertEquals(bu.height, bf.height, 1.0)
+        assertEquals(kotlin.math.abs(testSignedArea(unflipped)), kotlin.math.abs(testSignedArea(flipped)), 200.0)
+    }
+
+    @Test
+    fun normalScaleKeepStrokeWidthWorksAcrossWideScaleRange() {
+        val sqRing = listOf(
+            ShapeOps.makeRectangle(0.0, 0.0, 400.0, 400.0, "Outer"),
+            ShapeOps.reverseWinding(ShapeOps.makeRectangle(60.0, 60.0, 280.0, 280.0, "Inner"))
+        )
+        val cases = listOf(
+            0.35 to 0.35,
+            0.5 to 0.5,
+            1.5 to 1.5,
+            2.0 to 2.0,
+            3.0 to 3.0,
+            4.0 to 4.0,
+            0.4 to 1.0,
+            2.5 to 1.0,
+            1.0 to 3.0,
+            0.5 to 2.0,
+            2.0 to 0.5
+        )
+        for ((sx, sy) in cases) {
+            val res = ShapeOps.scalePaths(
+                sqRing,
+                sx,
+                sy,
+                com.glyphrstudio.mobile.core.model.ScaleAnchor.CENTER,
+                keepStrokeWidth = true
+            )
+            assertEquals("ring@($sx,$sy) contours", 2, res.size)
+            val sorted = res.sortedByDescending { kotlin.math.abs(testSignedArea(it)) }
+            val ob = BezierMath.pathBounds(sorted[0])!!
+            val ib = BezierMath.pathBounds(sorted[1])!!
+            assertTrue("bad coords@($sx,$sy)", hasNoBadCoords(sorted[0]) && hasNoBadCoords(sorted[1]))
+            assertFalse("self-intersect outer@($sx,$sy)", hasSelfIntersection(sorted[0]))
+            assertFalse("self-intersect inner@($sx,$sy)", hasSelfIntersection(sorted[1]))
+            assertEquals("outer W@($sx,$sy)", 400.0 * sx, ob.width, 4.0)
+            assertEquals("outer H@($sx,$sy)", 400.0 * sy, ob.height, 4.0)
+            assertEquals("stemX@($sx,$sy)", 60.0, ib.minX - ob.minX, 4.0)
+            assertEquals("stemY@($sx,$sy)", 60.0, ib.minY - ob.minY, 4.0)
+        }
+
+        // Tall vertical bar across extreme scales including 4.0x
+        val bar = listOf(ShapeOps.makeRectangle(0.0, 0.0, 100.0, 500.0, "Bar"))
+        for (s in listOf(0.3, 2.5, 4.0)) {
+            val res = ShapeOps.scalePaths(bar, s, s, com.glyphrstudio.mobile.core.model.ScaleAnchor.BASELINE, keepStrokeWidth = true)
+            val b = BezierMath.pathsBounds(res)!!
+            assertEquals("bar W@$s", 100.0, b.width, 4.0)
+            assertEquals("bar H@$s", 500.0 * s, b.height, 4.0)
+        }
+
+        // Circular oval ring at large scale (2.0x and 3.0x) and shrink (0.4x)
+        val ovalRing = listOf(
+            ShapeOps.makeOval(0.0, 0.0, 400.0, 400.0, "Outer"),
+            ShapeOps.reverseWinding(ShapeOps.makeOval(60.0, 60.0, 280.0, 280.0, "Inner"))
+        )
+        for (s in listOf(0.4, 2.0, 3.0)) {
+            val res = ShapeOps.scalePaths(ovalRing, s, s, com.glyphrstudio.mobile.core.model.ScaleAnchor.CENTER, keepStrokeWidth = true)
+            assertEquals("oval@($s) contours", 2, res.size)
+            val sorted = res.sortedByDescending { kotlin.math.abs(testSignedArea(it)) }
+            val ob = BezierMath.pathBounds(sorted[0])!!
+            val ib = BezierMath.pathBounds(sorted[1])!!
+            assertFalse("oval outer self-intersect@$s", hasSelfIntersection(sorted[0]))
+            assertFalse("oval inner self-intersect@$s", hasSelfIntersection(sorted[1]))
+            assertEquals("oval W@$s", 400.0 * s, ob.width, 4.0)
+            assertEquals("oval stem@$s", 60.0, ib.minX - ob.minX, 4.0)
+        }
+    }
+
+    @Test
+    fun rulePatternSupportsClassesAndOrTogetherAcrossRules() {
+        val classes = mapOf(
+            "c" to listOf('b'.code, 'd'.code, 'h'.code, 'y'.code),
+            "v" to listOf('a'.code, 'e'.code, 'o'.code, 'y'.code),
+            "x" to listOf('h'.code, 'o'.code)
+        )
+        val rp = com.glyphrstudio.mobile.core.model.RulePattern
+
+        // Adjacency (@c@v), parentheses, & (Union), | (XOR / not-intersection), ! (Negation / Diff)
+        assertEquals(listOf("@c", "@v"), rp.parseSequence("@c@v"))
+        assertEquals(listOf("(@c&@v)", "@x"), rp.parseSequence("(@c&@v)@x"))
+        assertEquals(listOf("@c", "(@v!@x)"), rp.parseSequence("@c(@v!@x)"))
+        assertEquals(listOf("f", "i"), rp.parseSequence("fi"))
+        assertEquals(listOf("U+E000", "U+E001"), rp.parseSequence("U+E000U+E001"))
+
+        // Set semantics: & = union, | = XOR (no intersection), ! = difference/negation
+        assertEquals(listOf('b'.code, 'd'.code, 'h'.code, 'y'.code, 'a'.code, 'e'.code, 'o'.code), rp.expandSlot("@c&@v", classes))
+        assertEquals(listOf('b'.code, 'd'.code, 'h'.code, 'a'.code, 'e'.code, 'o'.code), rp.expandSlot("@c|@v", classes))
+        assertFalse(rp.matchesSlot("@c|@v", 'y'.code, classes)) // shared overlap excluded!
+        assertEquals(listOf('b'.code, 'd'.code, 'h'.code), rp.expandSlot("@c!@v", classes))
+        assertEquals(listOf('b'.code, 'd'.code, 'y'.code, 'a'.code, 'e'.code), rp.expandSlot("(@c&@v)!@x", classes))
+        assertEquals(listOf('b'.code, 'd'.code), rp.expandSlot("@c!@v!@x", classes))
+        assertEquals(emptyList<Int>(), rp.expandSlot("a|a", classes))
+
+        // End-to-end shaping: ligature (@c!@v)@v, calt with (@c|@v), kern with (@c&@v)!@x
+        val lig = GlyphData(
+            id = "liga-pat-1",
+            gsubPattern = listOf("@c!@v", "@v")
+        )
+        val calt = GlyphData(
+            id = "calt-pat-1",
+            contextual = com.glyphrstudio.mobile.core.model.ContextualRuleData(
+                targetPattern = "@v!@x",
+                backtrackPattern = listOf("@c|@v"),
+                lookaheadPattern = listOf("@c&@v")
+            )
+        )
+        val kern = com.glyphrstudio.mobile.core.model.KernGroupData(
+            leftGroup = listOf("@c!@v"),
+            rightGroup = listOf("@v!@x"),
+            value = -35.0
+        )
+        val proj = GlyphrProject.fromTemplate("Logic", NeographyPresets.SCRIPT_TEMPLATES[0]).copy(
+            neography = NeographyData(
+                classes = classes,
+                shapingOrder = listOf("calt", "pos", "liga"),
+                caltOrder = listOf("calt-pat-1")
+            ),
+            ligatures = mapOf(lig.id to lig),
+            contextualAlternatives = mapOf(calt.id to calt),
+            kerning = mapOf("kern-1" to kern)
+        )
+
+        // Ligature (@c!@v)@v matches "ba" and "hy", NOT "ya" (y is in @v) or "bd"
+        assertEquals(listOf("liga-pat-1"), ScriptShaper.shapeLine("ba", proj, enableCalt = false).first.map { it.tokenId })
+        assertEquals(listOf("liga-pat-1"), ScriptShaper.shapeLine("hy", proj, enableCalt = false).first.map { it.tokenId })
+        assertEquals(listOf("y", "a"), ScriptShaper.shapeLine("ya", proj, enableCalt = false).first.map { it.tokenId })
+        assertEquals(listOf("b", "d"), ScriptShaper.shapeLine("bd", proj, enableCalt = false).first.map { it.tokenId })
+
+        // Calt matches "bay", NOT "yay" (y excluded by @c|@v!) or "boy" (o excluded by @v!@x!)
+        assertEquals(listOf("b", "calt-pat-1", "y"), ScriptShaper.shapeLine("bay", proj, enableLiga = false).first.map { it.tokenId })
+        assertEquals(listOf("y", "a", "y"), ScriptShaper.shapeLine("yay", proj, enableLiga = false).first.map { it.tokenId })
+        assertEquals(listOf("b", "o", "y"), ScriptShaper.shapeLine("boy", proj, enableLiga = false).first.map { it.tokenId })
+
+        // Kerning matches "ba", NOT "bo" (o in @x) or "ya" (y in @v)
+        assertEquals(-35.0, ScriptShaper.shapeLine("ba", proj, enableCalt = false, enableLiga = false).first[0].kernAfter, 1e-6)
+        assertEquals(0.0, ScriptShaper.shapeLine("bo", proj, enableCalt = false, enableLiga = false).first[0].kernAfter, 1e-6)
+        assertEquals(0.0, ScriptShaper.shapeLine("ya", proj, enableCalt = false, enableLiga = false).first[0].kernAfter, 1e-6)
+
+        // GS2 round-trip preserves pattern fields
+        val decoded = com.glyphrstudio.mobile.core.model.Gs2Json.decode(com.glyphrstudio.mobile.core.model.Gs2Json.encode(proj))
+        assertEquals(listOf("@c!@v", "@v"), decoded.ligatures["liga-pat-1"]!!.gsubPattern)
+        assertEquals("@v!@x", decoded.contextualAlternatives["calt-pat-1"]!!.contextual!!.targetPattern)
+        assertEquals(listOf("@c|@v"), decoded.contextualAlternatives["calt-pat-1"]!!.contextual!!.backtrackPattern)
+        assertEquals(listOf("@c&@v"), decoded.contextualAlternatives["calt-pat-1"]!!.contextual!!.lookaheadPattern)
+    }
+
+    @Test
+    fun normalScaleKeepStrokeWidthHandlesTiltedBarsNotchesAndDisjointDots() {
+        // 1. Tilted narrow bar (bbox aspect > 0.65) must NOT be falsely bypassed as a solid blob
+        val horizBar = ShapeOps.makeRectangle(0.0, 0.0, 300.0, 60.0, "Bar")
+        val tilted = ShapeOps.rotate(horizBar, 35.0, 150.0, 30.0)
+        val tiltedBounds = BezierMath.pathBounds(tilted)!!
+        assertTrue("Expected tilted bbox aspect > 0.65", minOf(tiltedBounds.width, tiltedBounds.height) / maxOf(tiltedBounds.width, tiltedBounds.height) > 0.65)
+        val tiltedScaled = ShapeOps.scalePaths(listOf(tilted), 2.0, 2.0, com.glyphrstudio.mobile.core.model.ScaleAnchor.CENTER, keepStrokeWidth = true)
+        assertEquals(1, tiltedScaled.size)
+        val stdArea = kotlin.math.abs(testSignedArea(ShapeOps.scalePaths(listOf(tilted), 2.0, 2.0, com.glyphrstudio.mobile.core.model.ScaleAnchor.CENTER, keepStrokeWidth = false).first()))
+        val lockArea = kotlin.math.abs(testSignedArea(tiltedScaled.first()))
+        // Affine 2x quadruples area (4x); keep-stroke-width keeps ~2x thickness-locked area!
+        assertTrue("Tilted bar was falsely bypassed (lockArea=$lockArea, stdArea=$stdArea)", lockArea < stdArea * 0.78)
+        assertFalse(hasSelfIntersection(tiltedScaled.first()))
+
+        // 2. Disjoint dot over stem ("i") must NOT vanish when scaling strongly upward (2.5x)
+        val stem = ShapeOps.makeRectangle(0.0, 0.0, 60.0, 300.0, "Stem")
+        val dot = ShapeOps.makeRectangle(10.0, 340.0, 40.0, 40.0, "Dot")
+        val iScaled = ShapeOps.scalePaths(listOf(stem, dot), 2.5, 2.5, com.glyphrstudio.mobile.core.model.ScaleAnchor.BASELINE, keepStrokeWidth = true)
+        assertEquals("Disjoint dot vanished at 2.5x", 2, iScaled.size)
+        assertTrue(iScaled.all { testSignedArea(it) > 0.0 && hasNoBadCoords(it) })
+
+        // 3. Stem with tiny 10-unit decorative notch must preserve real 80-unit stem, not lock to 10
+        fun pt(x: Double, y: Double) = com.glyphrstudio.mobile.core.model.PathPointData(
+            type = "corner",
+            p = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(x, y))
+        )
+        val notchedStem = com.glyphrstudio.mobile.core.model.PathData(
+            name = "Notched",
+            pathPoints = listOf(
+                pt(0.0, 0.0), pt(80.0, 0.0), pt(80.0, 400.0), pt(45.0, 400.0),
+                pt(45.0, 390.0), pt(35.0, 390.0), pt(35.0, 400.0), pt(0.0, 400.0)
+            )
+        )
+        val notchedUp = ShapeOps.scalePaths(listOf(notchedStem), 2.0, 2.0, com.glyphrstudio.mobile.core.model.ScaleAnchor.BASELINE, keepStrokeWidth = true)
+        assertEquals(1, notchedUp.size)
+        val nb = BezierMath.pathBounds(notchedUp.first())!!
+        assertEquals("Notch poisoned stem estimate", 80.0, nb.width, 6.0)
+        assertFalse(hasSelfIntersection(notchedUp.first()))
+
+        // 4. CW-wound ring scales identically across 0.6x and 2.0x
+        val cwRing = listOf(
+            ShapeOps.reverseWinding(ShapeOps.makeRectangle(0.0, 0.0, 400.0, 400.0, "Outer")),
+            ShapeOps.makeRectangle(60.0, 60.0, 280.0, 280.0, "Inner")
+        )
+        for (s in listOf(0.6, 2.0)) {
+            val res = ShapeOps.scalePaths(cwRing, s, s, com.glyphrstudio.mobile.core.model.ScaleAnchor.CENTER, keepStrokeWidth = true)
+            assertEquals(2, res.size)
+            val sorted = res.sortedByDescending { kotlin.math.abs(testSignedArea(it)) }
+            val ob = BezierMath.pathBounds(sorted[0])!!
+            val ib = BezierMath.pathBounds(sorted[1])!!
+            assertEquals(400.0 * s, ob.width, 4.0)
+            assertEquals(60.0, ib.minX - ob.minX, 4.0)
+        }
+    }
+
+    @Test
+    fun rulePatternSupportsNotAndRuleExclusionsAcrossRules() {
+        val classes = mapOf(
+            "c" to listOf('b'.code, 'd'.code, 'm'.code, 'n'.code, 'q'.code, 'x'.code),
+            "nasals" to listOf('m'.code, 'n'.code),
+            "v" to listOf('a'.code, 'e'.code, 'i'.code, 'o'.code, 'u'.code)
+        )
+        val universe = (classes.values.flatten() + listOf('y'.code)).distinct()
+        val rp = com.glyphrstudio.mobile.core.model.RulePattern
+
+        // Difference (!), unary NOT (!), and comma-separated exclusion branches
+        assertEquals(listOf('b'.code, 'd'.code, 'q'.code, 'x'.code), rp.expandSlot("@c!@nasals", classes))
+        assertEquals(listOf('b'.code, 'd'.code, 'q'.code, 'x'.code, 'y'.code), rp.expandSlot("!(@v&@nasals)", classes, universe))
+        assertTrue(rp.matchesSlot("!(a&e)", 'i'.code, classes))
+        assertFalse(rp.matchesSlot("!(a&e)", 'a'.code, classes))
+        assertTrue(rp.matchesSequenceExclusion("qu, xi", listOf('q'.code, 'u'.code), classes))
+        assertFalse(rp.matchesSequenceExclusion("qu, xi", listOf('q'.code, 'a'.code), classes))
+        assertTrue(rp.matchesBacktrackExclusion("st, n", listOf('a'.code, 's'.code, 't'.code), classes))
+        assertTrue(rp.matchesBacktrackExclusion("st, n", listOf('n'.code), classes))
+        assertFalse(rp.matchesBacktrackExclusion("st, n", listOf('a'.code, 's'.code), classes))
+        assertTrue(rp.matchesLookaheadExclusion("er, @nasals", listOf('e'.code, 'r'.code), classes))
+        assertTrue(rp.matchesLookaheadExclusion("er, @nasals", listOf('m'.code), classes))
+        assertFalse(rp.matchesLookaheadExclusion("er, @nasals", listOf('e'.code, 'a'.code), classes))
+
+        // Ligature @c@v EXCEPT match "qu, xi", EXCEPT backtrack "s", EXCEPT lookahead "r"
+        val lig = GlyphData(
+            id = "liga-exc-1",
+            gsubPattern = listOf("@c", "@v"),
+            gsubExclude = "qu, xi",
+            gsubExcludeBacktrack = "s",
+            gsubExcludeLookahead = "r"
+        )
+        // Calt target @v, EXCEPT backtrack "@nasals, st", EXCEPT lookahead "z, @nasals", EXCEPT target "u"
+        val calt = GlyphData(
+            id = "calt-exc-1",
+            contextual = com.glyphrstudio.mobile.core.model.ContextualRuleData(
+                targetPattern = "@v",
+                exclude = "u",
+                excludeBacktrack = "@nasals, st",
+                excludeLookahead = "z, @nasals"
+            )
+        )
+        // Kern between non-nasal consonants and non-nasals
+        val kern = com.glyphrstudio.mobile.core.model.KernGroupData(
+            leftGroup = listOf("@c!@nasals"),
+            rightGroup = listOf("!@nasals"),
+            value = -25.0
+        )
+        val proj = GlyphrProject.fromTemplate("Exclude", NeographyPresets.SCRIPT_TEMPLATES[0]).copy(
+            neography = NeographyData(
+                classes = classes,
+                shapingOrder = listOf("calt", "pos", "liga"),
+                caltOrder = listOf("calt-exc-1")
+            ),
+            ligatures = mapOf(lig.id to lig),
+            contextualAlternatives = mapOf(calt.id to calt),
+            kerning = mapOf("kern-1" to kern)
+        )
+
+        // Ligature checks
+        assertEquals(listOf("liga-exc-1"), ScriptShaper.shapeLine("ba", proj, enableCalt = false).first.map { it.tokenId })
+        assertEquals(listOf("q", "u"), ScriptShaper.shapeLine("qu", proj, enableCalt = false).first.map { it.tokenId })
+        assertEquals(listOf("x", "i"), ScriptShaper.shapeLine("xi", proj, enableCalt = false).first.map { it.tokenId })
+        assertEquals(listOf("s", "b", "a"), ScriptShaper.shapeLine("sba", proj, enableCalt = false).first.map { it.tokenId })
+        assertEquals(listOf("b", "a", "r"), ScriptShaper.shapeLine("bar", proj, enableCalt = false).first.map { it.tokenId })
+
+        // Calt checks (backtrack AND lookahead exceptions work independently!)
+        assertEquals(listOf("b", "calt-exc-1", "b"), ScriptShaper.shapeLine("bab", proj, enableLiga = false).first.map { it.tokenId })
+        assertEquals(listOf("n", "a", "b"), ScriptShaper.shapeLine("nab", proj, enableLiga = false).first.map { it.tokenId })
+        assertEquals(listOf("s", "t", "a", "b"), ScriptShaper.shapeLine("stab", proj, enableLiga = false).first.map { it.tokenId })
+        assertEquals(listOf("b", "a", "z"), ScriptShaper.shapeLine("baz", proj, enableLiga = false).first.map { it.tokenId })
+        assertEquals(listOf("b", "a", "m"), ScriptShaper.shapeLine("bam", proj, enableLiga = false).first.map { it.tokenId })
+        assertEquals(listOf("b", "u", "b"), ScriptShaper.shapeLine("bub", proj, enableLiga = false).first.map { it.tokenId })
+
+        // Kern checks
+        assertEquals(-25.0, ScriptShaper.shapeLine("ba", proj, enableCalt = false, enableLiga = false).first[0].kernAfter, 1e-6)
+        assertEquals(0.0, ScriptShaper.shapeLine("na", proj, enableCalt = false, enableLiga = false).first[0].kernAfter, 1e-6)
+        assertEquals(0.0, ScriptShaper.shapeLine("bn", proj, enableCalt = false, enableLiga = false).first[0].kernAfter, 1e-6)
+
+        // GS2 round-trip preserves all exclusion fields
+        val decoded = com.glyphrstudio.mobile.core.model.Gs2Json.decode(com.glyphrstudio.mobile.core.model.Gs2Json.encode(proj))
+        assertEquals("qu, xi", decoded.ligatures["liga-exc-1"]!!.gsubExclude)
+        assertEquals("s", decoded.ligatures["liga-exc-1"]!!.gsubExcludeBacktrack)
+        assertEquals("r", decoded.ligatures["liga-exc-1"]!!.gsubExcludeLookahead)
+        assertEquals("u", decoded.contextualAlternatives["calt-exc-1"]!!.contextual!!.exclude)
+        assertEquals("@nasals, st", decoded.contextualAlternatives["calt-exc-1"]!!.contextual!!.excludeBacktrack)
+        assertEquals("z, @nasals", decoded.contextualAlternatives["calt-exc-1"]!!.contextual!!.excludeLookahead)
+    }
+
+    @Test
+    fun rotateAndPathWindingDirectionWorkCleanly() {
+        val rect = ShapeOps.makeRectangle(0.0, 0.0, 200.0, 100.0, "Rect")
+        assertEquals(1, ShapeOps.pathWindingDirection(rect))
+        val flipped = ShapeOps.reverseWinding(rect)
+        assertEquals(-1, ShapeOps.pathWindingDirection(flipped))
+        assertEquals(1, ShapeOps.pathWindingDirection(ShapeOps.reverseWinding(flipped)))
+
+        val rotated90 = ShapeOps.rotate(rect, 90.0, 100.0, 50.0)
+        val rb = BezierMath.pathBounds(rotated90)!!
+        assertEquals(100.0, rb.width, 0.5)
+        assertEquals(200.0, rb.height, 0.5)
+        assertEquals(1, ShapeOps.pathWindingDirection(rotated90))
+
+        val rotated360 = ShapeOps.rotate(rect, 360.0, 100.0, 50.0)
+        val b360 = BezierMath.pathBounds(rotated360)!!
+        assertEquals(200.0, b360.width, 0.1)
+        assertEquals(100.0, b360.height, 0.1)
+
+        val line = com.glyphrstudio.mobile.core.model.PathData(
+            pathPoints = listOf(
+                com.glyphrstudio.mobile.core.model.PathPointData(p = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(0.0, 0.0))),
+                com.glyphrstudio.mobile.core.model.PathPointData(p = com.glyphrstudio.mobile.core.model.ControlPointData(com.glyphrstudio.mobile.core.model.CoordData(100.0, 0.0)))
+            )
+        )
+        assertEquals(0, ShapeOps.pathWindingDirection(line))
+    }
+
+    @Test
+    fun fontFluxJsonImporterImportsLigaPosCaltAndClassKerning() {
+        val sample = """
+            {
+              "family": "OpenTypeTest",
+              "styleName": "Regular",
+              "unitsPerEm": 1000,
+              "ascender": 800,
+              "descender": -200,
+              "glyphs": [
+                {"name": ".notdef", "unicode": 0, "advanceWidth": 500, "contours": []},
+                {"name": "A", "unicode": 65, "advanceWidth": 600, "contours": [[{"type":"M","x":0,"y":0},{"type":"L","x":300,"y":700},{"type":"L","x":600,"y":0}]]},
+                {"name": "V", "unicode": 86, "advanceWidth": 600, "contours": [[{"type":"M","x":0,"y":700},{"type":"L","x":300,"y":0},{"type":"L","x":600,"y":700}]]},
+                {"name": "f", "unicode": 102, "advanceWidth": 300, "contours": [[{"type":"M","x":0,"y":0},{"type":"L","x":200,"y":0},{"type":"L","x":200,"y":700}]]},
+                {"name": "i", "unicode": 105, "advanceWidth": 250, "contours": [[{"type":"M","x":0,"y":0},{"type":"L","x":100,"y":0},{"type":"L","x":100,"y":500}]]},
+                {"name": "f_i", "unicode": null, "advanceWidth": 520, "contours": [[{"type":"M","x":0,"y":0},{"type":"L","x":400,"y":0},{"type":"L","x":400,"y":700}]]},
+                {"name": "f.alt", "unicode": null, "advanceWidth": 320, "contours": [[{"type":"M","x":0,"y":0},{"type":"L","x":220,"y":0},{"type":"L","x":220,"y":680}]]},
+                {"name": "beh", "unicode": 1576, "advanceWidth": 600, "contours": [[{"type":"M","x":0,"y":0},{"type":"L","x":500,"y":0},{"type":"L","x":500,"y":300}]]},
+                {"name": "beh.init", "unicode": null, "advanceWidth": 450, "contours": [[{"type":"M","x":0,"y":0},{"type":"L","x":350,"y":0},{"type":"L","x":350,"y":300}]]}
+              ],
+              "substitutions": [
+                {"type":"ligature","feature":"liga","components":["f","i"],"ligature":"f_i"},
+                {"type":"single","feature":"init","from":"beh","to":"beh.init"},
+                {
+                  "type":"contextual",
+                  "feature":"calt",
+                  "backtrack":[["A"]],
+                  "input":[["f"]],
+                  "lookahead":[["V"]],
+                  "actions":[{"at":0,"substitutions":[{"type":"single","from":"f","to":"f.alt"}]}]
+                },
+                {
+                  "type":"reverse",
+                  "feature":"rclt",
+                  "from":"f",
+                  "to":"f.alt",
+                  "backtrack":[["i"]],
+                  "lookahead":[["A"]]
+                }
+              ],
+              "kerning": [{"left":"A","right":"V","value":-50}],
+              "kerningClasses": [{
+                "leftClasses": {"kern_L0": ["A", "f"]},
+                "rightClasses": {"kern_R0": ["V", "i"]},
+                "pairs": [{"left":"@kern_L0","right":"@kern_R0","value":-30}]
+              }]
+            }
+        """.trimIndent()
+
+        val proj = com.glyphrstudio.mobile.core.fontio.FontFluxJsonImporter.toProject(sample, "otf")
+        // Base glyphs retained
+        assertEquals(5, proj.totalDrawnGlyphs)
+        // Ligature + unmapped outline retained
+        assertEquals(1, proj.ligatures.size)
+        val lig = proj.ligatures.values.first()
+        assertEquals(listOf('f'.code, 'i'.code), lig.gsub)
+        assertEquals(1, lig.shapes.size)
+        assertEquals("liga", proj.neography.ligatureFeatures[lig.id])
+        // Positional rule + unmapped outline + RTL auto-detection
+        assertEquals(1, proj.positionalAlternatives.size)
+        val pos = proj.positionalAlternatives.values.first()
+        assertEquals(1576, pos.positional?.target)
+        assertEquals("initial", pos.positional?.position)
+        assertEquals(1, pos.shapes.size)
+        assertEquals(WritingDirection.RTL, proj.neography.writingDirection)
+        // Contextual & reverse rules + unmapped outline + caltOrder
+        assertEquals(2, proj.contextualAlternatives.size)
+        assertEquals(2, proj.neography.caltOrder.size)
+        val firstCalt = proj.contextualAlternatives[proj.neography.caltOrder[0]]!!
+        assertEquals('f'.code, firstCalt.contextual?.target)
+        assertEquals(listOf('A'.code), firstCalt.contextual?.backtrack)
+        assertEquals(listOf('V'.code), firstCalt.contextual?.lookahead)
+        assertEquals(1, firstCalt.shapes.size)
+        // Flat kern pair + Format 2 class kerning imported into neography.classes
+        assertEquals(2, proj.kerning.size)
+        assertEquals(listOf('A'.code, 'f'.code), proj.neography.classes["kern_L0"])
+        assertEquals(listOf('V'.code, 'i'.code), proj.neography.classes["kern_R0"])
+        assertTrue(proj.kerning.values.any { it.leftGroup == listOf("@kern_L0") && it.rightGroup == listOf("@kern_R0") && it.value == -30.0 })
+    }
+
+}
