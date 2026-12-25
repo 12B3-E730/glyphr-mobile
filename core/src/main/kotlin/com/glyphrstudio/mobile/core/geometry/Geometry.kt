@@ -482,6 +482,63 @@ object ShapeOps {
         return path.copy(pathPoints = rev)
     }
 
+    /**
+     * Normalizes contour winding order for the target binary font format using containment depth:
+     * - **TTF / WOFF (`glyf`)**: outer contours = CW (`-1`), holes = CCW (`+1`).
+     * - **OTF / CFF (`CFF `)**: outer contours = CCW (`+1`), holes = CW (`-1`).
+     */
+    fun normalizeWindingForFormat(paths: List<PathData>, format: String): List<PathData> {
+        if (paths.isEmpty()) return paths
+        val targetOuterSign = if (format.equals("otf", ignoreCase = true) || format.equals("cff", ignoreCase = true)) {
+            1 // CCW outer for CFF/OTF
+        } else {
+            -1 // CW outer for TrueType/TTF/WOFF
+        }
+        val polys = paths.map { if (it.pathPoints.size >= 3) flattenContour(it, curveSteps = 8) else emptyList() }
+        val boxes = polys.map { poly ->
+            if (poly.isEmpty()) null else BoundingBox(
+                poly.minOf { it.x }, poly.minOf { it.y },
+                poly.maxOf { it.x }, poly.maxOf { it.y }
+            )
+        }
+
+        fun pointInPoly(pt: Vec2, poly: List<Vec2>): Boolean {
+            var inside = false
+            var j = poly.lastIndex
+            for (i in poly.indices) {
+                val pi = poly[i]
+                val pj = poly[j]
+                if (((pi.y > pt.y) != (pj.y > pt.y)) &&
+                    (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / ((pj.y - pi.y).takeIf { abs(it) > 1e-12 } ?: 1e-12) + pi.x)
+                ) {
+                    inside = !inside
+                }
+                j = i
+            }
+            return inside
+        }
+
+        return paths.mapIndexed { idx, path ->
+            val poly = polys[idx]
+            val box = boxes[idx]
+            if (poly.size < 3 || box == null) return@mapIndexed path
+            val area = signedArea(poly)
+            if (abs(area) < 1e-3) return@mapIndexed path
+            val sample = poly[0]
+            var depth = 0
+            for (j in paths.indices) {
+                if (j == idx) continue
+                val ob = boxes[j] ?: continue
+                if (ob.width * ob.height < box.width * box.height) continue
+                if (!ob.contains(sample)) continue
+                if (pointInPoly(sample, polys[j])) depth++
+            }
+            val desiredSign = if (depth % 2 == 0) targetOuterSign else -targetOuterSign
+            val curSign = if (area > 0) 1 else -1
+            if (curSign != desiredSign) reverseWinding(path) else path
+        }
+    }
+
     fun rotate(path: PathData, angleDeg: Double, cx: Double, cy: Double): PathData {
         if (abs(angleDeg) < 1e-6) return path
         // Upstream GS2 rotates clockwise for positive degrees (angle * -1 in standard math)

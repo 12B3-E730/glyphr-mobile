@@ -17,6 +17,7 @@ data class FontCompileResult(
     val byteLength: Int = 0,
     val magicHex: String = "",
     val base64: String = "",
+    val payload: String = "",
     val error: String = "",
     val elapsedMs: Long = 0L,
     val runtime: String = "JavaScriptEngine"
@@ -151,7 +152,15 @@ object FontFluxEngine {
     """
 
     /**
-     * Compiles a FontFlux JSON spec into a font binary (.ttf / .otf / .sfnt).
+     * Compiles a FontFlux JSON spec into a font binary (.ttf / .otf / .woff / .sfnt).
+     *
+     * Key fixes:
+     * - Clears FontFlux.create()'s default phantom `space` glyph so glyph IDs match
+     *   OpenTypeCompiler 1-to-1 (preserving GDEF/GSUB/GPOS references).
+     * - Pushes normalized glyphs directly into `font._data.glyphs` so `advanceWidth: 0`
+     *   is never bypassed by FontFlux's falsy `t.advanceWidth &&` check in `addGlyph`.
+     * - Injects binary-ready `GDEF`, `GSUB`, and `GPOS` tables via `font.setFeatures(...)`
+     *   without triggering legacy kerning/substitution overwrites.
      */
     suspend fun compileFontJson(
         context: Context,
@@ -181,28 +190,73 @@ object FontFluxEngine {
                         (function() {
                             try {
                                 const spec = JSON.parse($escapedSpec);
+                                const family = spec.familyName || spec.family || 'GlyphrMobile';
+                                const style = spec.styleName || 'Regular';
+                                const upm = Number.isFinite(spec.unitsPerEm) ? spec.unitsPerEm : 1000;
+                                const asc = Number.isFinite(spec.ascender) ? spec.ascender : Math.round(upm * 0.8);
+                                const desc = Number.isFinite(spec.descender) ? spec.descender : -Math.round(upm * 0.2);
+
                                 const font = globalThis.FontFlux.create({
-                                    family: spec.family || 'GlyphrMobile',
-                                    unitsPerEm: spec.unitsPerEm || 1000,
-                                    ascender: spec.ascender || 800,
-                                    descender: spec.descender || -200
+                                    family: family,
+                                    style: style,
+                                    unitsPerEm: upm,
+                                    ascender: asc,
+                                    descender: desc
                                 });
-                                if (spec.styleName) font.info.styleName = spec.styleName;
-                                (spec.glyphs || []).forEach(g => font.addGlyph(g));
-                                (spec.substitutions || []).forEach(s => font.addSubstitution(s));
-                                (spec.kerning || []).forEach(k => font.addKerning(k));
-                                const buf = font.export({ format: $escapedFmt });
+                                font.info.familyName = family;
+                                font.info.styleName = style;
+                                if (spec.postScriptName) font.info.postScriptName = spec.postScriptName;
+                                if (Number.isFinite(spec.capHeight)) font.info.capHeight = spec.capHeight;
+                                if (Number.isFinite(spec.xHeight)) font.info.xHeight = spec.xHeight;
+                                if (Number.isFinite(spec.lineGap)) font.info.lineGap = spec.lineGap;
+
+                                // Clear default [.notdef, space] so GIDs match OpenTypeCompiler exactly!
+                                const rawGlyphs = Array.isArray(spec.glyphs) ? spec.glyphs : [];
+                                font._data.glyphs = rawGlyphs.map(function(g, idx) {
+                                    const adv = Number.isFinite(g.advanceWidth) ? Math.max(0, Math.min(65535, Math.round(g.advanceWidth))) : 0;
+                                    const entry = {
+                                        name: g.name || (idx === 0 ? '.notdef' : ('gid_' + idx)),
+                                        advanceWidth: adv,
+                                        contours: Array.isArray(g.contours)
+                                            ? g.contours.map(c => Array.isArray(c) ? c.filter(pt => !pt || pt.type !== 'Z') : c).filter(c => Array.isArray(c) && c.length > 0)
+                                            : []
+                                    };
+                                    if (g.unicode !== undefined && g.unicode !== null) entry.unicode = g.unicode;
+                                    if (Array.isArray(g.unicodes) && g.unicodes.length > 0) entry.unicodes = g.unicodes;
+                                    if (Number.isFinite(g.advanceHeight)) entry.advanceHeight = Math.max(0, Math.round(g.advanceHeight));
+                                    if (Number.isFinite(g.topSideBearing)) entry.topSideBearing = Math.round(g.topSideBearing);
+                                    return entry;
+                                });
+
+                                const hasFeatureTables = spec.features && (spec.features.GDEF || spec.features.GSUB || spec.features.GPOS);
+                                if (hasFeatureTables) {
+                                    // Leave kerning & substitutions empty so FontFlux preserves injected binary tables verbatim.
+                                    font._data.kerning = [];
+                                    font._data.substitutions = [];
+                                    const cleanFeatures = {};
+                                    if (spec.features.GDEF) cleanFeatures.GDEF = spec.features.GDEF;
+                                    if (spec.features.GSUB) cleanFeatures.GSUB = spec.features.GSUB;
+                                    if (spec.features.GPOS) cleanFeatures.GPOS = spec.features.GPOS;
+                                    font.setFeatures(cleanFeatures);
+                                } else {
+                                    (spec.substitutions || []).forEach(s => font.addSubstitution(s));
+                                    (spec.kerning || []).forEach(k => font.addKerning(k));
+                                }
+
+                                const fmt = String($escapedFmt || 'ttf').toLowerCase();
+                                const buf = font.export({ format: fmt });
                                 const bytes = new Uint8Array(buf);
                                 const magic = Array.from(bytes.slice(0, 4)).map(b => b.toString(16).padStart(2, '0')).join('');
                                 return JSON.stringify({
                                     ok: true,
-                                    format: $escapedFmt,
+                                    format: fmt,
                                     byteLength: bytes.length,
                                     magicHex: magic,
                                     base64: globalThis.__gmToBase64(buf)
                                 });
                             } catch (e) {
-                                return JSON.stringify({ ok: false, error: String(e && e.stack ? e.stack : e) });
+                                const msg = (e && e.stack) ? String(e.stack) : String(e);
+                                return JSON.stringify({ ok: false, error: 'FontFlux compile error: ' + msg });
                             }
                         })();
                     """.trimIndent()
@@ -214,7 +268,7 @@ object FontFluxEngine {
         } catch (t: Throwable) {
             return@withContext FontCompileResult(
                 ok = false,
-                error = "${t::class.simpleName}: ${t.message}"
+                error = "JavaScriptEngine compile failure (${t::class.simpleName}): ${t.message}"
             )
         } finally {
             sandbox?.close()
@@ -223,13 +277,17 @@ object FontFluxEngine {
         return@withContext try {
             json.decodeFromString<FontCompileResult>(rawResult).copy(elapsedMs = elapsed)
         } catch (t: Throwable) {
-            FontCompileResult(ok = false, error = "Bad isolate JSON: ${rawResult.take(240)} (${t.message})")
+            FontCompileResult(ok = false, error = "Bad isolate JSON: ${rawResult.take(320)} (${t.message})")
         }
     }
 
     /**
      * Parses a binary font (.ttf / .otf / .woff) inside an ephemeral V8 isolate and extracts
      * a normalized JSON snapshot consumed by [com.glyphrstudio.mobile.core.fontio.FontFluxJsonImporter].
+     *
+     * Avoids `font.getGlyphContours(g.name)` name-collision bugs by resolving composite contours
+     * directly by glyph index, preserves ALL unencoded glyphs, uses `??` so metric `0` values
+     * are preserved, and exports full `features` (`GDEF`/`GPOS`) plus `vhea`/`vmtx` metrics.
      */
     suspend fun importFontBytes(
         context: Context,
@@ -239,6 +297,12 @@ object FontFluxEngine {
             return@withContext FontCompileResult(
                 ok = false,
                 error = "JavaScriptSandbox not supported on this device."
+            )
+        }
+        if (fontBytes.isEmpty()) {
+            return@withContext FontCompileResult(
+                ok = false,
+                error = "Font file is empty (0 bytes)."
             )
         }
         var sandbox: JavaScriptSandbox? = null
@@ -273,44 +337,115 @@ object FontFluxEngine {
                                     if (p < len) out[p++] = ((b & 15) << 4) | (c >> 2);
                                     if (p < len) out[p++] = ((c & 3) << 6) | (d & 63);
                                 }
+                                if (out.byteLength < 12) {
+                                    throw new Error('Truncated font binary (' + out.byteLength + ' bytes)');
+                                }
                                 const font = globalThis.FontFlux.open(out);
                                 const info = font.info || {};
-                                const rawGlyphs = font.glyphs || font._data?.glyphs || [];
-                                const glyphs = rawGlyphs.map(g => {
+                                const rawGlyphs = font.glyphs || (font._data && font._data.glyphs) || [];
+
+                                function flattenGlyph(g, depth) {
+                                    if (!g || depth > 16) return [];
+                                    if (!g.components || g.components.length === 0) {
+                                        return Array.isArray(g.contours) ? g.contours : [];
+                                    }
+                                    const outContours = Array.isArray(g.contours) ? g.contours.slice() : [];
+                                    for (let ci = 0; ci < g.components.length; ci++) {
+                                        const comp = g.components[ci];
+                                        const target = (comp.glyphIndex !== undefined && rawGlyphs[comp.glyphIndex])
+                                            ? rawGlyphs[comp.glyphIndex]
+                                            : (comp.glyphName != null ? rawGlyphs.find(x => x && x.name === comp.glyphName) : null);
+                                        if (!target) continue;
+                                        const child = flattenGlyph(target, depth + 1);
+                                        const t = comp.transform || {};
+                                        const a = t.a ?? t.scaleX ?? 1;
+                                        const b = t.b ?? t.scale01 ?? 0;
+                                        const c = t.c ?? t.scale10 ?? 0;
+                                        const d = t.d ?? t.scaleY ?? 1;
+                                        const dx = comp.dx ?? comp.argument1 ?? t.dx ?? 0;
+                                        const dy = comp.dy ?? comp.argument2 ?? t.dy ?? 0;
+                                        for (let k = 0; k < child.length; k++) {
+                                            const contour = child[k];
+                                            if (!Array.isArray(contour)) continue;
+                                            outContours.push(contour.map(pt => {
+                                                if (pt && typeof pt.type === 'string') {
+                                                    const np = Object.assign({}, pt);
+                                                    if (pt.x !== undefined && pt.y !== undefined) {
+                                                        np.x = a * pt.x + c * pt.y + dx;
+                                                        np.y = b * pt.x + d * pt.y + dy;
+                                                    }
+                                                    if (pt.x1 !== undefined && pt.y1 !== undefined) {
+                                                        np.x1 = a * pt.x1 + c * pt.y1 + dx;
+                                                        np.y1 = b * pt.x1 + d * pt.y1 + dy;
+                                                    }
+                                                    if (pt.x2 !== undefined && pt.y2 !== undefined) {
+                                                        np.x2 = a * pt.x2 + c * pt.y2 + dx;
+                                                        np.y2 = b * pt.x2 + d * pt.y2 + dy;
+                                                    }
+                                                    return np;
+                                                }
+                                                return {
+                                                    x: a * pt.x + c * pt.y + dx,
+                                                    y: b * pt.x + d * pt.y + dy,
+                                                    onCurve: pt.onCurve !== false
+                                                };
+                                            }));
+                                        }
+                                    }
+                                    return outContours;
+                                }
+
+                                const glyphs = rawGlyphs.map((g, idx) => {
                                     let contours = [];
                                     try {
-                                        contours = font.getGlyphContours(g.name) || g.contours || [];
-                                    } catch (_) {
-                                        contours = g.contours || [];
+                                        contours = flattenGlyph(g, 0);
+                                    } catch (ce) {
+                                        contours = Array.isArray(g.contours) ? g.contours : [];
                                     }
-                                    return {
-                                        name: g.name || '',
+                                    const entry = {
+                                        index: idx,
+                                        name: g.name || (idx === 0 ? '.notdef' : ('gid_' + idx)),
                                         unicode: (g.unicode !== undefined && g.unicode !== null)
                                             ? g.unicode
                                             : (Array.isArray(g.unicodes) && g.unicodes.length > 0 ? g.unicodes[0] : null),
-                                        advanceWidth: g.advanceWidth || 0,
+                                        unicodes: Array.isArray(g.unicodes) ? g.unicodes : (g.unicode != null ? [g.unicode] : []),
+                                        advanceWidth: Number.isFinite(g.advanceWidth) ? g.advanceWidth : 0,
                                         contours: contours
                                     };
+                                    if (Number.isFinite(g.advanceHeight)) entry.advanceHeight = g.advanceHeight;
+                                    if (Number.isFinite(g.topSideBearing)) entry.topSideBearing = g.topSideBearing;
+                                    return entry;
                                 });
+
                                 const kerning = (typeof font.listKerning === 'function' ? font.listKerning() : []) || [];
                                 const kerningClasses = (font._data && Array.isArray(font._data.kerningClasses)) ? font._data.kerningClasses : [];
                                 const substitutions = (typeof font.listSubstitutions === 'function' ? font.listSubstitutions() : (font._data && font._data.substitutions) || []) || [];
+                                const features = (typeof font.getFeatures === 'function' ? font.getFeatures() : (font._data && font._data.features) || {}) || {};
+                                const hasVertical = !!(font._data && font._data.tables && (font._data.tables.vhea || font._data.tables.vmtx));
+
                                 const payload = {
-                                    family: info.family || info.fontFamily || 'Imported Font',
-                                    styleName: info.styleName || info.subfamily || 'Regular',
-                                    unitsPerEm: info.unitsPerEm || 1000,
-                                    ascender: info.ascender || 800,
-                                    descender: info.descender || -200,
-                                    capHeight: info.capHeight || null,
-                                    xHeight: info.xHeight || null,
+                                    family: info.familyName ?? info.family ?? info.fontFamily ?? 'Imported Font',
+                                    styleName: info.styleName ?? info.subfamily ?? 'Regular',
+                                    unitsPerEm: info.unitsPerEm ?? 1000,
+                                    ascender: info.ascender ?? 800,
+                                    descender: info.descender ?? -200,
+                                    capHeight: info.capHeight ?? null,
+                                    xHeight: info.xHeight ?? null,
+                                    hasVertical: hasVertical,
                                     glyphs: glyphs,
                                     kerning: kerning.slice(0, 8000),
                                     kerningClasses: kerningClasses.slice(0, 32),
-                                    substitutions: substitutions.slice(0, 2000)
+                                    substitutions: substitutions.slice(0, 4000),
+                                    features: {
+                                        GDEF: features.GDEF || null,
+                                        GPOS: features.GPOS || null
+                                    }
                                 };
-                                return JSON.stringify({ ok: true, base64: '', format: JSON.stringify(payload) });
+                                const jsonStr = JSON.stringify(payload);
+                                return JSON.stringify({ ok: true, format: jsonStr, payload: jsonStr, base64: '' });
                             } catch (e) {
-                                return JSON.stringify({ ok: false, error: String(e && e.stack ? e.stack : e) });
+                                const msg = (e && e.stack) ? String(e.stack) : String(e);
+                                return JSON.stringify({ ok: false, error: 'FontFlux parse error: ' + msg });
                             }
                         })();
                     """.trimIndent()
@@ -320,14 +455,17 @@ object FontFluxEngine {
                 }
             }
         } catch (t: Throwable) {
-            return@withContext FontCompileResult(ok = false, error = "${t::class.simpleName}: ${t.message}")
+            return@withContext FontCompileResult(
+                ok = false,
+                error = "JavaScriptEngine import failure (${t::class.simpleName}): ${t.message}"
+            )
         } finally {
             sandbox?.close()
         }
         return@withContext try {
             json.decodeFromString<FontCompileResult>(rawResult).copy(elapsedMs = elapsed)
         } catch (t: Throwable) {
-            FontCompileResult(ok = false, error = "Bad import JSON: ${rawResult.take(240)} (${t.message})")
+            FontCompileResult(ok = false, error = "Bad import JSON: ${rawResult.take(320)} (${t.message})")
         }
     }
 

@@ -19,6 +19,7 @@ import com.glyphrstudio.mobile.core.geometry.ShapeOps
 import com.glyphrstudio.mobile.core.geometry.ShapeResolver
 import com.glyphrstudio.mobile.core.model.CharacterRangeData
 import com.glyphrstudio.mobile.core.model.ComponentInstanceData
+import com.glyphrstudio.mobile.core.model.GlyphAnchorData
 import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphShapeData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
@@ -257,7 +258,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         val res = FontFluxEngine.importFontBytes(context, bytes)
                         if (!res.ok) error(res.error.ifBlank { "Font parse failed" })
-                        val proj = FontFluxJsonImporter.toProject(res.format, fmt)
+                        val snapshot = res.payload.ifBlank { res.format }
+                        val proj = FontFluxJsonImporter.toProject(snapshot, fmt)
                         repository.saveImportedProject(proj)
                     } else {
                         val text = bytes.toString(Charsets.UTF_8)
@@ -279,11 +281,13 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                         if (proj.ligatures.isNotEmpty()) add("${proj.ligatures.size} liga")
                         if (proj.positionalAlternatives.isNotEmpty()) add("${proj.positionalAlternatives.size} pos")
                         if (proj.contextualAlternatives.isNotEmpty()) add("${proj.contextualAlternatives.size} calt")
+                        if (proj.components.isNotEmpty()) add("${proj.components.size} comp")
                         if (proj.kerning.isNotEmpty()) add("${proj.kerning.size} kern")
+                        if (proj.neography.anchors.isNotEmpty()) add("${proj.neography.anchors.values.sumOf { it.size }} anchors")
                     }
                     statusBanner = "Imported \"${proj.settings.project.name}\" (${summaryParts.joinToString(" · ")})"
                 }.onFailure {
-                    statusBanner = "Import failed: ${it.message?.take(140)}"
+                    statusBanner = "Import failed: ${it.message?.take(220)}"
                 }
             } finally {
                 isImporting = false
@@ -311,19 +315,21 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         previewTypefaceError = null
         viewModelScope.launch {
             try {
-                val spec = Gs2ToFontFlux.buildSpecJson(proj)
+                val compiled = Gs2ToFontFlux.compileProject(proj, "ttf")
+                val spec = Gs2ToFontFlux.buildSpecJson(proj, compiled, format = "ttf")
                 val res = FontFluxEngine.compileFontJson(context, spec, format = "ttf")
                 if (!res.ok) {
                     previewTypeface = null
-                    previewTypefaceError = res.error.take(160)
+                    previewTypefaceError = res.error.take(240)
                 } else {
                     val file = repository.stagePreviewTtf(FontFluxEngine.decodeBytes(res))
                     previewTypeface = Typeface.createFromFile(file)
-                    statusBanner = "HarfBuzz preview ready (${res.elapsedMs} ms)"
+                    val warn = if (compiled.diagnostics.isNotEmpty()) " · ${compiled.diagnostics.size} warning(s)" else ""
+                    statusBanner = "HarfBuzz preview ready (${res.elapsedMs} ms$warn)"
                 }
             } catch (t: Throwable) {
                 previewTypeface = null
-                previewTypefaceError = t.message?.take(160) ?: "Failed to load typeface"
+                previewTypefaceError = t.message?.take(240) ?: "Failed to load typeface"
             } finally {
                 isCompilingPreview = false
             }
@@ -617,6 +623,29 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setOrUpdateAnchor(itemId: String, anchor: GlyphAnchorData) {
+        updateProject { proj ->
+            val list = proj.neography.anchors[itemId].orEmpty()
+            val idx = list.indexOfFirst { it.name.equals(anchor.name, ignoreCase = true) }
+            val nextList = if (idx >= 0) {
+                list.toMutableList().also { it[idx] = anchor }
+            } else {
+                list + anchor
+            }
+            proj.copy(neography = proj.neography.copy(anchors = proj.neography.anchors + (itemId to nextList)))
+        }
+    }
+
+    fun removeAnchor(itemId: String, anchorName: String) {
+        updateProject { proj ->
+            val list = proj.neography.anchors[itemId].orEmpty()
+            val nextList = list.filterNot { it.name.equals(anchorName, ignoreCase = true) }
+            val nextMap = if (nextList.isEmpty()) proj.neography.anchors - itemId
+            else proj.neography.anchors + (itemId to nextList)
+            proj.copy(neography = proj.neography.copy(anchors = nextMap))
+        }
+    }
+
     fun exportAndShareFont(context: Context, format: String) {
         val proj = currentProject ?: return
         if (isExporting) return
@@ -624,15 +653,23 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         statusBanner = "Compiling ${format.uppercase()}..."
         viewModelScope.launch {
             try {
-                val spec = Gs2ToFontFlux.buildSpecJson(proj)
+                val compiled = Gs2ToFontFlux.compileProject(proj, format)
+                val spec = Gs2ToFontFlux.buildSpecJson(proj, compiled, format = format)
                 val res = FontFluxEngine.compileFontJson(context, spec, format = format)
                 if (!res.ok) {
-                    statusBanner = "Export failed: ${res.error.take(140)}"
+                    statusBanner = "Export failed: ${res.error.take(220)}"
                 } else {
                     val bytes = FontFluxEngine.decodeBytes(res)
                     val safeName = proj.settings.font.family.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Script" }
                     val fileName = "$safeName.$format"
                     val file = repository.stageExportFile(fileName, bytes)
+                    if (format == "ttf" || format == "otf") {
+                        val tfCheck = runCatching { Typeface.createFromFile(file) }
+                        if (tfCheck.isFailure) {
+                            statusBanner = "Export warning: Typeface validation failed (${tfCheck.exceptionOrNull()?.message?.take(120)})"
+                            return@launch
+                        }
+                    }
                     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                     val share = Intent(Intent.ACTION_SEND).apply {
                         type = when (format) {
@@ -644,7 +681,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     context.startActivity(Intent.createChooser(share, "Export $fileName"))
-                    statusBanner = "Exported $fileName (${bytes.size} bytes · ${res.elapsedMs} ms)"
+                    val warn = if (compiled.diagnostics.isNotEmpty()) " · ${compiled.diagnostics.size} warning(s)" else ""
+                    statusBanner = "Exported $fileName (${bytes.size} bytes · ${res.elapsedMs} ms$warn)"
                 }
             } finally {
                 isExporting = false
@@ -668,14 +706,24 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         statusBanner = "Compiling ${format.uppercase()}..."
         viewModelScope.launch {
             try {
-                val spec = Gs2ToFontFlux.buildSpecJson(proj)
+                val compiled = Gs2ToFontFlux.compileProject(proj, format)
+                val spec = Gs2ToFontFlux.buildSpecJson(proj, compiled, format = format)
                 val res = FontFluxEngine.compileFontJson(context, spec, format = format)
                 if (!res.ok) {
-                    statusBanner = "Export failed: ${res.error.take(140)}"
+                    statusBanner = "Export failed: ${res.error.take(220)}"
                 } else {
                     val bytes = FontFluxEngine.decodeBytes(res)
+                    if (format == "ttf" || format == "otf") {
+                        val tmp = repository.stagePreviewTtf(bytes)
+                        val tfCheck = runCatching { Typeface.createFromFile(tmp) }
+                        if (tfCheck.isFailure) {
+                            statusBanner = "Export failed Typeface check: ${tfCheck.exceptionOrNull()?.message?.take(140)}"
+                            return@launch
+                        }
+                    }
                     repository.writeBytesToUri(uri, bytes)
-                    statusBanner = "Saved .$format (${bytes.size} bytes · ${res.elapsedMs} ms)"
+                    val warn = if (compiled.diagnostics.isNotEmpty()) " · ${compiled.diagnostics.size} warning(s)" else ""
+                    statusBanner = "Saved .$format (${bytes.size} bytes · ${res.elapsedMs} ms$warn)"
                 }
             } finally {
                 isExporting = false

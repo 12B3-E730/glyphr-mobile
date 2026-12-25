@@ -3,6 +3,7 @@ package com.glyphrstudio.mobile.core.validation
 import com.glyphrstudio.mobile.core.geometry.BezierMath
 import com.glyphrstudio.mobile.core.model.GlyphrProject
 import com.glyphrstudio.mobile.core.model.PathData
+import com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler
 import kotlin.math.abs
 
 data class PreflightCheck(
@@ -41,7 +42,9 @@ object PreflightValidator {
             detail = if (hasNotdef) "Custom .notdef present" else "Auto-generated on export"
         )
 
-        val brokenLigas = project.ligatures.values.count { it.effectiveGsubSlots.size < 2 }
+        val brokenLigas = project.ligatures.values.count {
+            it.effectiveGsubSlots.size < 2 && !(it.effectiveGsubSlots.size == 1 && it.gsubOut.isNotEmpty())
+        }
         checks += PreflightCheck(
             id = "ligatures",
             label = "Ligature rules",
@@ -61,6 +64,22 @@ object PreflightValidator {
                 "${brokenCalt + brokenPos} missing target"
             } else {
                 "${project.contextualAlternatives.size} calt · ${project.positionalAlternatives.size} pos"
+            }
+        )
+
+        val compiled = OpenTypeCompiler.compile(project)
+        val pipeWarnings = compiled.diagnostics.count { it.code == "REMOVED_PIPE_OPERATOR" }
+        val cycleWarnings = compiled.diagnostics.count { it.code == "CLASS_CYCLE" }
+        val emptyWarnings = compiled.diagnostics.count { it.code == "EMPTY_CLASS" }
+        checks += PreflightCheck(
+            id = "opentype",
+            label = "OpenType compiler",
+            ok = pipeWarnings == 0 && cycleWarnings == 0,
+            detail = when {
+                pipeWarnings > 0 -> "$pipeWarnings use removed '|'"
+                cycleWarnings > 0 -> "$cycleWarnings class cycle(s)"
+                emptyWarnings > 0 -> "${compiled.lookupOrder.size} lookups · $emptyWarnings empty class"
+                else -> "${compiled.lookupOrder.size} lookup(s)" + if (compiled.hasVertical) " · vert" else ""
             }
         )
 

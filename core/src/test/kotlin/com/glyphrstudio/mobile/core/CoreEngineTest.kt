@@ -703,23 +703,25 @@ class CoreEngineTest {
         )
         val rp = com.glyphrstudio.mobile.core.model.RulePattern
 
-        // Adjacency (@c@v), parentheses, & (Union), | (XOR / not-intersection), ! (Negation / Diff)
+        // Adjacency (@c@v), parentheses, & (Union), ^ (Intersection), ! (Negation / Diff)
         assertEquals(listOf("@c", "@v"), rp.parseSequence("@c@v"))
         assertEquals(listOf("(@c&@v)", "@x"), rp.parseSequence("(@c&@v)@x"))
         assertEquals(listOf("@c", "(@v!@x)"), rp.parseSequence("@c(@v!@x)"))
         assertEquals(listOf("f", "i"), rp.parseSequence("fi"))
         assertEquals(listOf("U+E000", "U+E001"), rp.parseSequence("U+E000U+E001"))
 
-        // Set semantics: & = union, | = XOR (no intersection), ! = difference/negation
+        // Set semantics: & = union, ^ = intersection, ! = difference/negation; '|' removed
         assertEquals(listOf('b'.code, 'd'.code, 'h'.code, 'y'.code, 'a'.code, 'e'.code, 'o'.code), rp.expandSlot("@c&@v", classes))
-        assertEquals(listOf('b'.code, 'd'.code, 'h'.code, 'a'.code, 'e'.code, 'o'.code), rp.expandSlot("@c|@v", classes))
-        assertFalse(rp.matchesSlot("@c|@v", 'y'.code, classes)) // shared overlap excluded!
+        assertEquals(listOf('y'.code), rp.expandSlot("@c^@v", classes))
+        assertTrue(rp.matchesSlot("@c^@v", 'y'.code, classes))
+        assertFalse(rp.matchesSlot("@c^@v", 'b'.code, classes))
         assertEquals(listOf('b'.code, 'd'.code, 'h'.code), rp.expandSlot("@c!@v", classes))
         assertEquals(listOf('b'.code, 'd'.code, 'y'.code, 'a'.code, 'e'.code), rp.expandSlot("(@c&@v)!@x", classes))
         assertEquals(listOf('b'.code, 'd'.code), rp.expandSlot("@c!@v!@x", classes))
-        assertEquals(emptyList<Int>(), rp.expandSlot("a|a", classes))
+        assertEquals(null, rp.parseSlotExpr("@c|@v"))
+        assertEquals(emptyList<String>(), rp.parseSequence("@c|@v"))
 
-        // End-to-end shaping: ligature (@c!@v)@v, calt with (@c|@v), kern with (@c&@v)!@x
+        // End-to-end shaping: ligature (@c!@v)@v, calt with (@c&@v), kern with (@c&@v)!@x
         val lig = GlyphData(
             id = "liga-pat-1",
             gsubPattern = listOf("@c!@v", "@v")
@@ -728,7 +730,7 @@ class CoreEngineTest {
             id = "calt-pat-1",
             contextual = com.glyphrstudio.mobile.core.model.ContextualRuleData(
                 targetPattern = "@v!@x",
-                backtrackPattern = listOf("@c|@v"),
+                backtrackPattern = listOf("@c!@v"),
                 lookaheadPattern = listOf("@c&@v")
             )
         )
@@ -754,7 +756,7 @@ class CoreEngineTest {
         assertEquals(listOf("y", "a"), ScriptShaper.shapeLine("ya", proj, enableCalt = false).first.map { it.tokenId })
         assertEquals(listOf("b", "d"), ScriptShaper.shapeLine("bd", proj, enableCalt = false).first.map { it.tokenId })
 
-        // Calt matches "bay", NOT "yay" (y excluded by @c|@v!) or "boy" (o excluded by @v!@x!)
+        // Calt matches "bay", NOT "yay" (y excluded by @c!@v!) or "boy" (o excluded by @v!@x!)
         assertEquals(listOf("b", "calt-pat-1", "y"), ScriptShaper.shapeLine("bay", proj, enableLiga = false).first.map { it.tokenId })
         assertEquals(listOf("y", "a", "y"), ScriptShaper.shapeLine("yay", proj, enableLiga = false).first.map { it.tokenId })
         assertEquals(listOf("b", "o", "y"), ScriptShaper.shapeLine("boy", proj, enableLiga = false).first.map { it.tokenId })
@@ -768,7 +770,7 @@ class CoreEngineTest {
         val decoded = com.glyphrstudio.mobile.core.model.Gs2Json.decode(com.glyphrstudio.mobile.core.model.Gs2Json.encode(proj))
         assertEquals(listOf("@c!@v", "@v"), decoded.ligatures["liga-pat-1"]!!.gsubPattern)
         assertEquals("@v!@x", decoded.contextualAlternatives["calt-pat-1"]!!.contextual!!.targetPattern)
-        assertEquals(listOf("@c|@v"), decoded.contextualAlternatives["calt-pat-1"]!!.contextual!!.backtrackPattern)
+        assertEquals(listOf("@c!@v"), decoded.contextualAlternatives["calt-pat-1"]!!.contextual!!.backtrackPattern)
         assertEquals(listOf("@c&@v"), decoded.contextualAlternatives["calt-pat-1"]!!.contextual!!.lookaheadPattern)
     }
 
@@ -1023,6 +1025,299 @@ class CoreEngineTest {
         assertEquals(listOf('A'.code, 'f'.code), proj.neography.classes["kern_L0"])
         assertEquals(listOf('V'.code, 'i'.code), proj.neography.classes["kern_R0"])
         assertTrue(proj.kerning.values.any { it.leftGroup == listOf("@kern_L0") && it.rightGroup == listOf("@kern_R0") && it.value == -30.0 })
+    }
+
+    // -----------------------------------------------------------------------
+    // OpenType Compiler, Class Algebra DSL, Negative Advance & Font I/O Tests
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun classAlgebraDslEvaluatesUnionDifferenceIntersectionSuffixAndRejectsPipe() {
+        val rp = com.glyphrstudio.mobile.core.model.RulePattern
+        val staticClasses = mapOf(
+            "a" to listOf('k'.code, 't'.code, 'a'.code, 'e'.code),
+            "c" to listOf('k'.code, 't'.code),
+            "v" to listOf('a'.code, 'e'.code),
+            "b" to listOf('t'.code, 'e'.code, 'z'.code)
+        )
+        val existingGlyphs = setOf("k", "t", "a", "e", "z", "k.init", "t.init")
+        val cpToName = { cp: Int -> cp.toChar().toString() }
+        val nameToCp = { nm: String -> if (nm.length == 1) nm[0].code else null }
+
+        val res = rp.evaluateClassDefinitions(
+            staticClasses = staticClasses,
+            classExpressions = mapOf(
+                "u" to "@c&@v",
+                "d" to "@a!@c",
+                "i" to "@a^@b",
+                "ci" to "@c.init",
+                "empty" to "@c^@v",
+                "cycA" to "@cycB",
+                "cycB" to "@cycA",
+                "badPipe" to "@c|@v"
+            ),
+            existingGlyphNames = existingGlyphs,
+            codePointToGlyphName = cpToName,
+            glyphNameToCodePoint = nameToCp
+        )
+
+        assertEquals(listOf("k", "t", "a", "e"), res.resolvedGlyphNames["u"])
+        assertEquals(listOf("a", "e"), res.resolvedGlyphNames["d"])
+        assertEquals(listOf("t", "e"), res.resolvedGlyphNames["i"])
+        assertEquals(listOf("k.init", "t.init"), res.resolvedGlyphNames["ci"])
+        assertFalse("empty" in res.resolvedGlyphNames)
+        assertTrue("empty" in res.emptyClasses)
+        assertTrue(res.cycles.isNotEmpty())
+        assertFalse("badPipe" in res.resolvedGlyphNames)
+        assertTrue(res.warnings.any { it.contains("'|'") })
+
+        // Verify direct parser strictly rejects '|'
+        assertTrue(rp.containsPipeOperator("@c|@v"))
+        assertEquals(null, rp.parseSlotExpr("@c|@v"))
+        assertEquals(emptyList<String>(), rp.parseSequence("@c|@v"))
+        assertNotNull(rp.validateExpression("@c|@v"))
+    }
+
+    @Test
+    fun cartesianLigatureUnrollsAndSortsLongestFirst() {
+        val rect = ShapeOps.makeRectangle(0.0, 0.0, 400.0, 600.0)
+        val proj = GlyphrProject.fromTemplate("CartLig", NeographyPresets.SCRIPT_TEMPLATES[5]).copy(
+            glyphs = mapOf(
+                "glyph-0x6B" to GlyphData(id = "glyph-0x6B", name = "k", advanceWidth = 500.0, shapes = listOf(rect)),
+                "glyph-0x74" to GlyphData(id = "glyph-0x74", name = "t", advanceWidth = 400.0, shapes = listOf(rect)),
+                "glyph-0x61" to GlyphData(id = "glyph-0x61", name = "a", advanceWidth = 480.0, shapes = listOf(rect)),
+                "glyph-0x65" to GlyphData(id = "glyph-0x65", name = "e", advanceWidth = 460.0, shapes = listOf(rect)),
+                "glyph-0x6E" to GlyphData(id = "glyph-0x6E", name = "n", advanceWidth = 500.0, shapes = listOf(rect))
+            ),
+            neography = NeographyData(
+                classes = mapOf(
+                    "c" to listOf('k'.code, 't'.code),
+                    "v" to listOf('a'.code, 'e'.code)
+                )
+            ),
+            ligatures = mapOf(
+                "liga-cv" to GlyphData(
+                    id = "liga-cv",
+                    name = "lig_cv",
+                    gsubPattern = listOf("@c", "@v"),
+                    advanceWidth = 700.0,
+                    shapes = listOf(rect)
+                ),
+                "liga-kan" to GlyphData(
+                    id = "liga-kan",
+                    name = "lig_kan",
+                    gsub = listOf('k'.code, 'a'.code, 'n'.code),
+                    advanceWidth = 900.0,
+                    shapes = listOf(rect)
+                )
+            )
+        )
+
+        val compiled = com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler.compile(proj, "ttf")
+        val subLines = compiled.fea.lines().map { it.trim() }.filter { it.startsWith("sub ") && it.endsWith(";") }
+        // 3-glyph sequence "k a n" MUST appear before 2-glyph unrolled rules "k a", "t a", "k e", "t e"
+        val idxKan = subLines.indexOf("sub k a n by lig_kan;")
+        val idxKa = subLines.indexOf("sub k a by lig_cv;")
+        val idxTa = subLines.indexOf("sub t a by lig_cv;")
+        val idxKe = subLines.indexOf("sub k e by lig_cv;")
+        val idxTe = subLines.indexOf("sub t e by lig_cv;")
+        assertTrue("Missing sub k a n: $subLines", idxKan >= 0)
+        assertTrue("Expected unrolled Cartesian pairs: $subLines", idxKa >= 0 && idxTa >= 0 && idxKe >= 0 && idxTe >= 0)
+        assertTrue("Expected longest-first order (kan=$idxKan before ka=$idxKa)", idxKan < idxKa)
+    }
+
+    @Test
+    fun puaPositionalSuffixesAutoRouteIntoCaltWithIgnoreMarks() {
+        val rect = ShapeOps.makeRectangle(0.0, 0.0, 400.0, 500.0)
+        val cp = 0xE001
+        val proj = GlyphrProject.fromTemplate("PuaPos", NeographyPresets.SCRIPT_TEMPLATES[0]).copy(
+            glyphs = mapOf(
+                "glyph-0xE001" to GlyphData(id = "glyph-0xE001", name = "uniE001", advanceWidth = 500.0, shapes = listOf(rect))
+            ),
+            components = mapOf(
+                "comp-init" to GlyphData(id = "comp-init", name = "uniE001.init", advanceWidth = 480.0, shapes = listOf(rect)),
+                "comp-medi" to GlyphData(id = "comp-medi", name = "uniE001.medi", advanceWidth = 460.0, shapes = listOf(rect)),
+                "comp-fina" to GlyphData(id = "comp-fina", name = "uniE001.fina", advanceWidth = 470.0, shapes = listOf(rect)),
+                "comp-isol" to GlyphData(id = "comp-isol", name = "uniE001.isol", advanceWidth = 500.0, shapes = listOf(rect))
+            ),
+            neography = NeographyData(writingDirection = WritingDirection.LTR, scriptType = "alphabet")
+        )
+        assertEquals(0xE001, cp)
+        val compiled = com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler.compile(proj, "ttf")
+        val caltLookups = compiled.lookupOrder.filter { it.table == "GSUB" && (it.feature == "calt" || it.feature == "rclt") }
+        assertTrue("Expected PUA positional forms auto-routed to calt/rclt: ${compiled.lookupOrder}", caltLookups.isNotEmpty())
+        assertTrue(
+            "Expected IgnoreMarks lookupflag on auto-routed calt/rclt lookups",
+            caltLookups.all { it.lookupFlag and com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler.FLAG_IGNORE_MARKS != 0 }
+        )
+        assertTrue(compiled.fea.contains("feature calt {"))
+        assertTrue(compiled.fea.contains("lookupflag IgnoreMarks;"))
+    }
+
+    @Test
+    fun sequenceKernCompilesToContextualGpos() {
+        val rect = ShapeOps.makeRectangle(0.0, 0.0, 400.0, 600.0)
+        val proj = GlyphrProject.fromTemplate("SeqKern", NeographyPresets.SCRIPT_TEMPLATES[5]).copy(
+            glyphs = mapOf(
+                "glyph-0x41" to GlyphData(id = "glyph-0x41", name = "A", advanceWidth = 600.0, shapes = listOf(rect)),
+                "glyph-0x56" to GlyphData(id = "glyph-0x56", name = "V", advanceWidth = 600.0, shapes = listOf(rect)),
+                "glyph-0x66" to GlyphData(id = "glyph-0x66", name = "f", advanceWidth = 300.0, shapes = listOf(rect)),
+                "glyph-0x69" to GlyphData(id = "glyph-0x69", name = "i", advanceWidth = 250.0, shapes = listOf(rect)),
+                "glyph-0x74" to GlyphData(id = "glyph-0x74", name = "t", advanceWidth = 350.0, shapes = listOf(rect))
+            ),
+            kerning = mapOf(
+                "k-pair" to com.glyphrstudio.mobile.core.model.KernGroupData(
+                    leftGroup = listOf("A"),
+                    rightGroup = listOf("V"),
+                    value = -50.0
+                ),
+                "k-seq3" to com.glyphrstudio.mobile.core.model.KernGroupData(
+                    sequence = listOf("f", "i", "t"),
+                    value = -30.0
+                ),
+                "k-ctx" to com.glyphrstudio.mobile.core.model.KernGroupData(
+                    sequence = listOf("f", "i"),
+                    lookaheadPattern = listOf("t"),
+                    value = -20.0
+                )
+            )
+        )
+
+        val compiled = com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler.compile(proj, "ttf")
+        val gposLookups = compiled.lookupOrder.filter { it.table == "GPOS" }
+        assertTrue("Expected GPOS Type 2 pair lookup: $gposLookups", gposLookups.any { it.lookupType == 2 && it.feature == "kern" })
+        assertTrue("Expected GPOS Type 7/8 contextual lookup: $gposLookups", gposLookups.any { it.lookupType in setOf(7, 8) && it.feature == "kern" })
+        assertTrue(gposLookups.any { it.lookupType == 7 })
+        assertTrue(gposLookups.any { it.lookupType == 8 })
+    }
+
+    @Test
+    fun negativeAdvanceWidthRoundTripsInShaperAndExportSpec() {
+        val rect = ShapeOps.makeRectangle(-120.0, 0.0, 120.0, 500.0)
+        val proj = GlyphrProject.fromTemplate("NegAdv", NeographyPresets.SCRIPT_TEMPLATES[5]).copy(
+            glyphs = mapOf(
+                "glyph-0x41" to GlyphData(id = "glyph-0x41", name = "A", advanceWidth = 500.0, shapes = listOf(rect)),
+                "glyph-0x42" to GlyphData(id = "glyph-0x42", name = "B", advanceWidth = -180.0, shapes = listOf(rect))
+            )
+        )
+        // Shaper cursor moves backward for negative advanceWidth
+        val (shaped, _) = ScriptShaper.shapeLine("AB", proj)
+        assertEquals(500.0, shaped[0].xAdvance, 1e-6)
+        assertEquals(-180.0, shaped[1].xAdvance, 1e-6)
+        assertEquals(320.0, shaped.sumOf { it.xAdvance + it.kernAfter }, 1e-6)
+
+        // OpenType compiler emits hmtx=0 (no uint16 underflow) + GPOS Type 1 dist xAdvance = -180
+        val compiled = com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler.compile(proj, "ttf")
+        val cgB = compiled.glyphs.first { it.name == "B" }
+        assertEquals(0, cgB.hmtxAdvanceWidth)
+        assertEquals(-180, cgB.negativeAdvanceDelta)
+        assertTrue(compiled.lookupOrder.any { it.table == "GPOS" && it.feature == "dist" && it.lookupType == 1 })
+        assertTrue(compiled.fea.contains("pos B <0 0 -180 0>;"))
+
+        // Importing the compiled GPOS + hmtx=0 reconstructs logical -180.0 advanceWidth!
+        val snapshot = """
+            {
+              "family": "NegAdv",
+              "styleName": "Regular",
+              "unitsPerEm": 1000,
+              "ascender": 800,
+              "descender": -200,
+              "glyphs": [
+                {"index":0,"name":".notdef","unicode":0,"advanceWidth":500,"contours":[]},
+                {"index":1,"name":"A","unicode":65,"advanceWidth":500,"contours":[]},
+                {"index":2,"name":"B","unicode":66,"advanceWidth":0,"contours":[]}
+              ],
+              "features": { "GPOS": ${compiled.gpos} }
+            }
+        """.trimIndent()
+        val reimported = com.glyphrstudio.mobile.core.fontio.FontFluxJsonImporter.toProject(snapshot, "ttf")
+        assertEquals(-180.0, reimported.getGlyphByCodePoint(66)!!.advanceWidth, 1e-6)
+    }
+
+    @Test
+    fun fontImportAndExportRoundTripPreservesContoursMetricsAndRules() {
+        val outer = ShapeOps.makeRectangle(0.0, 0.0, 500.0, 700.0, "Outer")
+        val inner = ShapeOps.makeRectangle(100.0, 100.0, 300.0, 500.0, "Inner")
+        // Verify format-specific winding normalization: TTF CW outer / CCW hole; OTF CCW outer / CW hole
+        val ttfNorm = ShapeOps.normalizeWindingForFormat(listOf(outer, inner), "ttf")
+        assertEquals(-1, ShapeOps.pathWindingDirection(ttfNorm[0]))
+        assertEquals(1, ShapeOps.pathWindingDirection(ttfNorm[1]))
+        val otfNorm = ShapeOps.normalizeWindingForFormat(listOf(outer, inner), "otf")
+        assertEquals(1, ShapeOps.pathWindingDirection(otfNorm[0]))
+        assertEquals(-1, ShapeOps.pathWindingDirection(otfNorm[1]))
+
+        val comp = GlyphData(id = "comp-alt", name = "A.ss01", advanceWidth = 580.0, shapes = listOf(outer))
+        val proj = GlyphrProject.fromTemplate("RoundTrip", NeographyPresets.SCRIPT_TEMPLATES[5]).copy(
+            glyphs = mapOf(
+                "glyph-0x41" to GlyphData(id = "glyph-0x41", name = "A", advanceWidth = 600.0, shapes = listOf(outer, inner)),
+                "glyph-0x56" to GlyphData(id = "glyph-0x56", name = "V", advanceWidth = 580.0, shapes = listOf(outer)),
+                "glyph-0x301" to GlyphData(id = "glyph-0x301", name = "acutecomb", advanceWidth = 0.0, shapes = listOf(inner))
+            ),
+            components = mapOf("comp-alt" to comp),
+            ligatures = mapOf(
+                "liga-av" to GlyphData(id = "liga-av", name = "A_V", gsub = listOf(0x41, 0x56), advanceWidth = 900.0, shapes = listOf(outer))
+            ),
+            kerning = mapOf(
+                "k-av" to com.glyphrstudio.mobile.core.model.KernGroupData(leftGroup = listOf("A"), rightGroup = listOf("V"), value = -40.0)
+            ),
+            neography = NeographyData(
+                anchors = mapOf(
+                    "glyph-0x41" to listOf(com.glyphrstudio.mobile.core.model.GlyphAnchorData("top", 250.0, 720.0, "base")),
+                    "glyph-0x301" to listOf(com.glyphrstudio.mobile.core.model.GlyphAnchorData("_top", 150.0, 500.0, "mark"))
+                )
+            )
+        )
+
+        val compiled = com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler.compile(proj, "ttf")
+        assertEquals(".notdef", compiled.glyphs[0].name)
+        assertEquals(compiled.glyphs.size, compiled.glyphs.map { it.name }.toSet().size)
+        assertNotNull(compiled.gdef)
+        assertNotNull(compiled.gsub)
+        assertNotNull(compiled.gpos)
+        assertTrue(compiled.lookupOrder.any { it.feature == "liga" && it.lookupType == 4 })
+        assertTrue(compiled.lookupOrder.any { it.feature == "ss01" && it.lookupType == 1 })
+        assertTrue(compiled.lookupOrder.any { it.feature == "mark" && it.lookupType == 4 })
+        assertTrue(compiled.lookupOrder.any { it.feature == "kern" && it.lookupType == 2 })
+
+        // Re-import JSON snapshot carrying contours (Q + C), unencoded glyph, metrics (descent = 0 preserved), and GPOS
+        val snapshot = """
+            {
+              "family": "RoundTrip",
+              "styleName": "Regular",
+              "unitsPerEm": 1000,
+              "ascender": 800,
+              "descender": 0,
+              "glyphs": [
+                {"index":0,"name":".notdef","unicode":0,"advanceWidth":500,"contours":[]},
+                {"index":1,"name":"A","unicode":65,"advanceWidth":600,"contours":[
+                  [{"type":"M","x":0,"y":0},{"type":"L","x":0,"y":700},{"type":"L","x":500,"y":700},{"type":"L","x":500,"y":0},{"type":"Z"}],
+                  [{"type":"M","x":100,"y":100},{"type":"L","x":400,"y":100},{"type":"L","x":400,"y":600},{"type":"L","x":100,"y":600},{"type":"Z"}]
+                ]},
+                {"index":2,"name":"V","unicode":86,"advanceWidth":580,"contours":[
+                  [{"x":0,"y":700,"onCurve":false},{"x":290,"y":0,"onCurve":false},{"x":580,"y":700,"onCurve":false}]
+                ]},
+                {"index":3,"name":"acutecomb","unicode":769,"advanceWidth":0,"contours":[
+                  [{"type":"M","x":100,"y":600},{"type":"C","x1":150,"y1":700,"x2":200,"y2":750,"x":250,"y":700},{"type":"Z"}]
+                ]},
+                {"index":4,"name":"A.ss01","unicode":null,"advanceWidth":580,"contours":[
+                  [{"type":"M","x":0,"y":0},{"type":"L","x":500,"y":0},{"type":"L","x":500,"y":700},{"type":"Z"}]
+                ]}
+              ],
+              "substitutions": [
+                {"type":"ligature","feature":"liga","components":["A","V"],"ligature":"A_V"}
+              ],
+              "features": { "GPOS": ${compiled.gpos} }
+            }
+        """.trimIndent()
+        val reimported = com.glyphrstudio.mobile.core.fontio.FontFluxJsonImporter.toProject(snapshot, "otf")
+        assertEquals("RoundTrip", reimported.settings.font.family)
+        assertEquals(0, reimported.settings.font.descent)
+        assertEquals(2, reimported.getGlyphByCodePoint(65)!!.shapes.size)
+        assertEquals(1, reimported.getGlyphByCodePoint(86)!!.shapes.size) // all-off-curve contour preserved!
+        assertEquals(0.0, reimported.getGlyphByCodePoint(769)!!.advanceWidth, 1e-6)
+        assertTrue("Unencoded glyph A.ss01 must be preserved in components", reimported.components.values.any { it.name == "A.ss01" })
+        assertTrue("GPOS anchors must round-trip", reimported.neography.anchors.isNotEmpty())
+        assertTrue("GPOS kerning must round-trip", reimported.kerning.isNotEmpty())
     }
 
 }

@@ -312,6 +312,11 @@ data class GlyphData(
     val shapes: List<@Serializable(with = GlyphShapeSerializer::class) GlyphShapeData> = emptyList(),
     @Serializable(with = GsubListSerializer::class) val gsub: List<Int> = emptyList(),
     val gsubPattern: List<String> = emptyList(),
+    val gsubOut: List<String> = emptyList(),
+    val alternates: List<String> = emptyList(),
+    val ligCarets: List<Int> = emptyList(),
+    val advanceHeight: Double? = null,
+    val topSideBearing: Double? = null,
     val gsubExclude: String = "",
     val gsubExcludeBacktrack: String = "",
     val gsubExcludeLookahead: String = "",
@@ -438,8 +443,28 @@ data class CoordData(
 data class KernGroupData(
     val leftGroup: List<String> = emptyList(),
     val rightGroup: List<String> = emptyList(),
-    val value: Double = 0.0
-)
+    val value: Double = 0.0,
+    /** Multi-glyph or class sequence (e.g. `["f", "i"]` or `["@c", "@v", "@x"]`). When >2 items or contextual, compiles to GPOS Type 7/8. */
+    val sequence: List<String> = emptyList(),
+    val backtrackPattern: List<String> = emptyList(),
+    val lookaheadPattern: List<String> = emptyList(),
+    /** Optional conditional positioning nudges (`dist`/`kern`/`vkrn`). */
+    val deltaX: Double = 0.0,
+    val deltaY: Double = 0.0,
+    val deltaAdvance: Double = 0.0,
+    /** OpenType GPOS feature tag: `"kern"`, `"vkrn"`, or `"dist"`. */
+    val featureTag: String = "kern"
+) {
+    val isContextualOrSequence: Boolean
+        get() = sequence.size > 2 || backtrackPattern.isNotEmpty() || lookaheadPattern.isNotEmpty() ||
+            (sequence.size == 1 && (deltaX != 0.0 || deltaY != 0.0 || deltaAdvance != 0.0))
+
+    val effectiveSequenceSlots: List<String>
+        get() = sequence.ifEmpty {
+            if (leftGroup.size == 1 && rightGroup.size == 1) listOf(leftGroup[0], rightGroup[0])
+            else emptyList()
+        }
+}
 
 // ---------------------------------------------------------------------------
 // Neography Extension (stored under top-level "neography" for upstream GS2 safety)
@@ -473,8 +498,16 @@ data class GlyphAnchorData(
     val name: String = "top",
     val x: Double = 250.0,
     val y: Double = 720.0,
-    val kind: String = "base" // base | mark
-)
+    val kind: String = "base" // base | mark | entry | exit
+) {
+    val resolvedKind: String
+        get() = when {
+            name.startsWith("_") -> "mark"
+            name.equals("entry", ignoreCase = true) -> "entry"
+            name.equals("exit", ignoreCase = true) -> "exit"
+            else -> kind
+        }
+}
 
 @Serializable
 data class NeographyGuideSettings(
@@ -489,13 +522,17 @@ data class NeographyData(
     val scriptType: String = "custom",
     val shapingOrder: List<String> = listOf("calt", "pos", "liga"),
     val classes: Map<String, List<Int>> = emptyMap(),
+    val classExpressions: Map<String, String> = emptyMap(),
     val joiningTypes: Map<String, JoiningType> = emptyMap(),
     val ligatureFeatures: Map<String, String> = emptyMap(),
     val caltOrder: List<String> = emptyList(),
     val anchors: Map<String, List<GlyphAnchorData>> = emptyMap(),
     val customBoundaries: String = "",
     val guideSettings: NeographyGuideSettings = NeographyGuideSettings(),
-    val canvasTheme: String = "auto"
+    val canvasTheme: String = "auto",
+    val rawFea: String = "",
+    val rawFeaOverride: Boolean = false,
+    val useMarkFilteringSets: Boolean = true
 )
 
 data class ScriptTemplate(

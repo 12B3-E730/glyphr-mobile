@@ -108,6 +108,7 @@ import com.glyphrstudio.mobile.core.geometry.Vec2
 import com.glyphrstudio.mobile.core.model.ComponentInstanceData
 import com.glyphrstudio.mobile.core.model.ControlPointData
 import com.glyphrstudio.mobile.core.model.CoordData
+import com.glyphrstudio.mobile.core.model.GlyphAnchorData
 import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.PathData
 import com.glyphrstudio.mobile.core.model.PathPointData
@@ -135,7 +136,8 @@ enum class DrawTool(val label: String) {
     PEN("Pen"),
     BRUSH("Nib"),
     RECT("Rect"),
-    OVAL("Oval");
+    OVAL("Oval"),
+    ANCHOR("Anchor");
 
     val icon: ImageVector
         get() = when (this) {
@@ -145,6 +147,7 @@ enum class DrawTool(val label: String) {
             BRUSH -> StudioIcons.ToolBrush
             RECT -> StudioIcons.ToolRect
             OVAL -> StudioIcons.ToolOval
+            ANCHOR -> StudioIcons.ToolAnchor
         }
 }
 
@@ -169,6 +172,7 @@ fun DrawStudioScreen(
     var marqueeStartFont by remember(itemId) { mutableStateOf<Vec2?>(null) }
     var marqueeEndFont by remember(itemId) { mutableStateOf<Vec2?>(null) }
     var marqueeActive by remember(itemId) { mutableStateOf(false) }
+    var activeAnchorName by remember { mutableStateOf("top") }
     var showInspector by remember { mutableStateOf(false) }
     var showFilmstrip by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
@@ -230,13 +234,13 @@ fun DrawStudioScreen(
         val minY: Double
         val maxY: Double
         if (bounds != null && bounds.isValid && (bounds.width > 1.0 || bounds.height > 1.0)) {
-            minX = min(0.0, bounds.minX)
-            maxX = max(glyph.advanceWidth.coerceAtLeast(bounds.maxX), bounds.maxX)
+            minX = min(min(0.0, glyph.advanceWidth), bounds.minX)
+            maxX = max(max(0.0, glyph.advanceWidth), bounds.maxX)
             minY = bounds.minY
             maxY = bounds.maxY
         } else {
-            minX = 0.0
-            maxX = glyph.advanceWidth.coerceAtLeast(font.upm * 0.4)
+            minX = min(0.0, glyph.advanceWidth)
+            maxX = max(glyph.advanceWidth, font.upm * 0.4)
             minY = font.descent.toDouble()
             maxY = font.ascent.toDouble()
         }
@@ -827,7 +831,7 @@ fun DrawStudioScreen(
                                     }
                                     ch.consume()
                                 }
-                                DrawTool.PEN, DrawTool.RECT, DrawTool.OVAL -> {
+                                DrawTool.PEN, DrawTool.RECT, DrawTool.OVAL, DrawTool.ANCHOR -> {
                                     ch.consume()
                                 }
                             }
@@ -909,6 +913,18 @@ fun DrawStudioScreen(
                                     selectedShapeIdx = newIdx
                                     selectedShapeIndices = setOf(newIdx)
                                 }
+                                toolNow == DrawTool.ANCHOR -> {
+                                    val target = curSnapFn(curScreenToFont(lastPos))
+                                    val aName = activeAnchorName
+                                    val kind = when {
+                                        aName.startsWith("_") -> "mark"
+                                        aName.equals("entry", ignoreCase = true) -> "entry"
+                                        aName.equals("exit", ignoreCase = true) -> "exit"
+                                        else -> "base"
+                                    }
+                                    vm.setOrUpdateAnchor(itemId, GlyphAnchorData(name = aName, x = target.x, y = target.y, kind = kind))
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
                             }
                         }
                     }
@@ -956,8 +972,15 @@ fun DrawStudioScreen(
             }
             val leftX = panX
             val rightX = (panX + glyph.advanceWidth * zoom).toFloat()
-            drawLine(accentColor.copy(alpha = 0.4f), Offset(leftX, 0f), Offset(leftX, size.height), strokeWidth = 1.6f)
-            drawLine(accentColor.copy(alpha = 0.4f), Offset(rightX, 0f), Offset(rightX, size.height), strokeWidth = 1.6f)
+            val negAdvance = glyph.advanceWidth < 0.0
+            drawLine(accentColor.copy(alpha = 0.45f), Offset(leftX, 0f), Offset(leftX, size.height), strokeWidth = 1.6f)
+            drawLine(
+                color = if (negAdvance) Color(0xFFD97706).copy(alpha = 0.78f) else accentColor.copy(alpha = 0.45f),
+                start = Offset(rightX, 0f),
+                end = Offset(rightX, size.height),
+                strokeWidth = if (negAdvance) 2.2f else 1.6f,
+                pathEffect = if (negAdvance) metricDash else null
+            )
 
             // Symmetry guide
             val sym = project.neography.guideSettings.symmetryMode
@@ -1156,6 +1179,34 @@ fun DrawStudioScreen(
                 for (i in rightPts.lastIndex downTo 0) previewPath.lineTo(rightPts[i].x, rightPts[i].y)
                 previewPath.close()
                 drawPath(previewPath, color = accentColor.copy(alpha = 0.55f))
+            }
+
+            // Canvas anchors (Builder #3: mark / mkmk / curs / Mark-to-Ligature)
+            val glyphAnchors = project.neography.anchors[itemId].orEmpty()
+            if (glyphAnchors.isNotEmpty()) {
+                val baseAnchorColor = accentColor
+                val markAnchorColor = Color(0xFF0EA5E9)
+                val cursAnchorColor = Color(0xFFD97706)
+                glyphAnchors.forEach { anc ->
+                    val sp = fontToScreen(Vec2(anc.x, anc.y))
+                    val c = when (anc.resolvedKind) {
+                        "mark" -> markAnchorColor
+                        "entry", "exit" -> cursAnchorColor
+                        else -> baseAnchorColor
+                    }
+                    val r = 10f
+                    val diamond = androidx.compose.ui.graphics.Path().apply {
+                        moveTo(sp.x, sp.y - r)
+                        lineTo(sp.x + r, sp.y)
+                        lineTo(sp.x, sp.y + r)
+                        lineTo(sp.x - r, sp.y)
+                        close()
+                    }
+                    drawPath(diamond, color = if (anc.name.equals(activeAnchorName, true) && activeTool == DrawTool.ANCHOR) c else boardBg)
+                    drawPath(diamond, color = c, style = Stroke(2.6f))
+                    drawLine(c.copy(alpha = 0.6f), Offset(sp.x - r - 6f, sp.y), Offset(sp.x + r + 6f, sp.y), strokeWidth = 1.5f)
+                    drawLine(c.copy(alpha = 0.6f), Offset(sp.x, sp.y - r - 6f), Offset(sp.x, sp.y + r + 6f), strokeWidth = 1.5f)
+                }
             }
 
             // Hold-and-drag marquee selection box (Move & Nodes)
@@ -2120,6 +2171,64 @@ fun DrawStudioScreen(
                         }
                     }
                 }
+            } else if (activeTool == DrawTool.ANCHOR) {
+                val anchorNames = listOf("top", "bottom", "_top", "_bottom", "entry", "exit")
+                val existing = project.neography.anchors[itemId].orEmpty()
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+                    shadowElevation = 4.dp
+                ) {
+                    LazyRow(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(anchorNames.size) { idx ->
+                            val nm = anchorNames[idx]
+                            val sel = activeAnchorName == nm
+                            val present = existing.any { it.name.equals(nm, true) }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = when {
+                                    sel -> MaterialTheme.colorScheme.primary
+                                    present -> MaterialTheme.colorScheme.secondaryContainer
+                                    else -> MaterialTheme.colorScheme.surfaceContainerLowest
+                                },
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { activeAnchorName = nm }
+                            ) {
+                                Text(
+                                    text = if (present) "$nm •" else nm,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                        if (existing.any { it.name.equals(activeAnchorName, true) }) {
+                            item {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    modifier = Modifier.size(28.dp).clip(CircleShape).clickable {
+                                        vm.removeAnchor(itemId, activeAnchorName)
+                                    }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "Remove anchor",
+                                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else if (activeTool == DrawTool.BRUSH) {
                 NibConfigControls(
                     width = vm.nibWidth,
@@ -2498,7 +2607,7 @@ private fun InspectorPanelContent(
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.surfaceContainerHighest,
                             modifier = Modifier.size(28.dp).clip(CircleShape).clickable {
-                                val next = (width - 10.0).coerceAtLeast(0.0)
+                                val next = (width - 10.0).coerceAtLeast(-font.upm.toDouble())
                                 width = next
                                 vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = next))
                             }
@@ -2527,12 +2636,12 @@ private fun InspectorPanelContent(
                     }
                 }
                 Slider(
-                    value = width.toFloat(),
+                    value = width.toFloat().coerceIn(-font.upm * 0.5f, font.upm * 1.5f),
                     onValueChange = { width = it.toDouble() },
                     onValueChangeFinished = {
                         vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = width))
                     },
-                    valueRange = 0f..(font.upm * 1.5f)
+                    valueRange = (-font.upm * 0.5f)..(font.upm * 1.5f)
                 )
                 Surface(
                     shape = RoundedCornerShape(50),
@@ -2562,7 +2671,7 @@ private fun InspectorPanelContent(
                         },
                         confirmButton = {
                             TextButton(onClick = {
-                                txt.trim().toDoubleOrNull()?.coerceIn(0.0, font.upm * 2.0)?.let { v ->
+                                txt.trim().toDoubleOrNull()?.coerceIn(-font.upm * 2.0, font.upm * 2.0)?.let { v ->
                                     width = v
                                     vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = v))
                                 }

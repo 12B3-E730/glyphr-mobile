@@ -77,17 +77,20 @@ object ScriptShaper {
             val glyph = resolveGlyph(tok, project)
             val baseCp = resolveBaseCodePoint(tok, project)
             val nextBaseCp = tokens.getOrNull(idx + 1)?.let { resolveBaseCodePoint(it, project) }
-            val kern = if (enableKern && baseCp != null && nextBaseCp != null) {
+            val seqDelta = if (enableKern) sequenceAdjustments(tokens, idx, project) else Triple(0.0, 0.0, 0.0)
+            val pairKern = if (enableKern && baseCp != null && nextBaseCp != null) {
                 kernValue(baseCp, nextBaseCp, project)
             } else {
                 0.0
             }
+            val rawAdv = glyph?.advanceWidth ?: (project.settings.font.upm * 0.5)
+            // Negative advanceWidth moves the shaping cursor backward without clamping.
             ShapedGlyph(
                 tokenId = tok,
                 glyph = glyph,
                 baseCodePoint = baseCp,
-                xAdvance = glyph?.advanceWidth ?: (project.settings.font.upm * 0.5),
-                kernAfter = kern,
+                xAdvance = rawAdv + seqDelta.third,
+                kernAfter = pairKern,
                 lineIndex = 0
             )
         }
@@ -330,19 +333,64 @@ object ScriptShaper {
     private fun kernValue(leftCp: Int, rightCp: Int, project: GlyphrProject): Double {
         val classes = project.neography.classes
         for (kg in project.kerning.values) {
-            if (kg.leftGroup.any { RulePattern.matchesSlot(it, leftCp, classes) } &&
-                kg.rightGroup.any { RulePattern.matchesSlot(it, rightCp, classes) }
+            if (kg.isContextualOrSequence) continue
+            val lGroup = if (kg.sequence.size == 2) listOf(kg.sequence[0]) else kg.leftGroup
+            val rGroup = if (kg.sequence.size == 2) listOf(kg.sequence[1]) else kg.rightGroup
+            if (lGroup.any { RulePattern.matchesSlot(it, leftCp, classes) } &&
+                rGroup.any { RulePattern.matchesSlot(it, rightCp, classes) }
             ) {
-                return kg.value
+                return kg.value + kg.deltaAdvance
             }
         }
         return 0.0
+    }
+
+    private fun sequenceAdjustments(
+        tokens: List<String>,
+        index: Int,
+        project: GlyphrProject
+    ): Triple<Double, Double, Double> {
+        val classes = project.neography.classes
+        var dx = 0.0
+        var dy = 0.0
+        var dAdv = 0.0
+        for (kg in project.kerning.values) {
+            if (!kg.isContextualOrSequence) continue
+            val seq = kg.effectiveSequenceSlots
+            if (seq.isEmpty()) continue
+            val adjustOffset = if (seq.size == 1) 0 else seq.lastIndex - 1
+            val start = index - adjustOffset
+            if (start < 0 || start + seq.size > tokens.size) continue
+            val seqOk = seq.indices.all { k ->
+                val cp = resolveBaseCodePoint(tokens[start + k], project) ?: return@all false
+                RulePattern.matchesSlot(seq[k], cp, classes)
+            }
+            if (!seqOk) continue
+            val bOk = kg.backtrackPattern.isEmpty() || (start >= kg.backtrackPattern.size && kg.backtrackPattern.indices.all { b ->
+                val cp = resolveBaseCodePoint(tokens[start - kg.backtrackPattern.size + b], project) ?: return@all false
+                RulePattern.matchesSlot(kg.backtrackPattern[b], cp, classes)
+            })
+            if (!bOk) continue
+            val end = start + seq.size
+            val lOk = kg.lookaheadPattern.isEmpty() || (end + kg.lookaheadPattern.size <= tokens.size && kg.lookaheadPattern.indices.all { l ->
+                val cp = resolveBaseCodePoint(tokens[end + l], project) ?: return@all false
+                RulePattern.matchesSlot(kg.lookaheadPattern[l], cp, classes)
+            })
+            if (!lOk) continue
+            dx += kg.deltaX
+            dy += kg.deltaY
+            dAdv += kg.deltaAdvance + if (seq.size == 1) kg.value else kg.value
+        }
+        return Triple(dx, dy, dAdv)
     }
 
     fun normalizeTag(pos: String): String = when (pos.lowercase()) {
         "initial", "init" -> "init"
         "medial", "medi" -> "medi"
         "final", "fina" -> "fina"
+        "med2" -> "med2"
+        "fin2" -> "fin2"
+        "fin3" -> "fin3"
         else -> "isol"
     }
 }
