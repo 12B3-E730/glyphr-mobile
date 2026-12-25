@@ -6,3 +6,11 @@ core/build/
 local.properties
 *.apk
 *.aab
+*.jks
+*.keystore
+*.iml
+.idea/
+*.log
+captures/
+.DS_Store
+Thumbs.db
