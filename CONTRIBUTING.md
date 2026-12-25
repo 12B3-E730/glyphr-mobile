@@ -1,34 +1,21 @@
-# Contributing to Glyphr Mobile
+# Contributing
 
-Thanks for contributing!
+## Ground rules
 
-## Principles
+- Keep `:core` pure Kotlin (no Android imports) so geometry, shaping, OpenType compiling, and tests stay fast and easy to run.
+- Don't break old `.gs2` files — give any new serialized fields default values.
+- Skip heavy dependencies and annotation processors (no Hilt/KAPT/KSP).
+- Keep the app name **Glyphr Mobile** and keep canvas controls icon-first so they fit on small screens.
 
-- Keep the `:core` module **pure JVM Kotlin** (no Android imports) so geometry, DSL, shaping, OpenType compilation, and JSON import logic stay fast to test anywhere.
-- Preserve **Glyphr Studio 2 (`.gs2`) backwards compatibility**: any new serialized model field must provide a safe default value.
-- Avoid introducing unnecessary third-party dependencies or heavy annotation processors (no Hilt/KAPT/KSP).
-- Keep the brand name **Glyphr Mobile** consistent across UI strings and docs.
-- Keep canvas UI icon-first and concise for small mobile screens.
+## Before you open a PR
 
-## Local Setup
-
-1. Ensure JDK 21 and Android SDK 36 are installed and configured in `local.properties` (see [README.md](README.md)).
-2. Create a focused branch from `main`.
-3. Run the checks before opening a pull request:
+1. Set up JDK 21, Android SDK 36, and `local.properties` (see [README.md](README.md)).
+2. Branch off `main`.
+3. Run:
    ```bash
    ./gradlew :core:test
    ./gradlew :app:assembleDebug
    ```
-
-## Pull Requests
-
-- Clearly state what changed and why.
-- Add or update unit tests in `core/src/test/` for any `:core` logic changes.
-- Note explicitly what was **not** verified (for example, on-device HarfBuzz rendering if you did not test on Android hardware or an emulator).
-- Include screenshots or screen recordings for UI changes when practical.
-
-## Code Style
-
-- Follow standard Kotlin formatting and existing package structure.
-- Prefer pure, immutable data transforms for geometry and project state updates.
-- Do not modify `local.properties` or commit APKs, keystores, or build outputs.
+4. Add tests in `core/src/test/` for any `:core` changes.
+5. Say briefly what changed, attach screenshots if it's a UI change, and mention anything you didn't get to test (like on-device HarfBuzz rendering).
+6. Don't commit `local.properties`, APKs, keystores, or build folders.

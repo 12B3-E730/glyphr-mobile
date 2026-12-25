@@ -1,14 +1,8 @@
-# Security Policy
+# Security
 
-## Reporting a Vulnerability
+If you find a security bug, please don't post it in a public issue.
 
-Please do not open a public issue for security vulnerabilities.
+Open a private report using GitHub Security Advisories:
+`https://github.com/12B3-E730/glyphr-mobile/security/advisories/new`
 
-Instead, report suspected vulnerabilities privately via **GitHub Security Advisories** for this repository (`https://github.com/12B3-E730/glyphr-mobile/security/advisories/new`).
-
-Include as much detail as possible:
-- Affected version or commit
-- Steps or sample file (`.gs2`, `.ttf`, `.otf`, `.woff`, or DSL/raw `.fea` input) to reproduce
-- Expected vs. actual behavior and potential impact
-
-Reports involving untrusted font binaries or `.gs2` imports parsed inside the isolated `androidx.javascriptengine` sandbox are especially appreciated.
+Include the commit or version, steps to reproduce, and (if you can) a small sample `.gs2`, `.ttf`, `.otf`, `.woff`, or `.fea` file that triggers it.

@@ -1,13 +1,10 @@
-## Summary
+## What changed
 -
 
-## Changes
--
-
-## Testing
+## Checks
 - [ ] `./gradlew :core:test` passed
-- [ ] `./gradlew :app:assembleDebug` built cleanly
-- [ ] Tested on Android device / emulator (or note below why not)
+- [ ] `./gradlew :app:assembleDebug` passed
+- [ ] Tested on a device or emulator (or explain why not below)
 
-## Unverified / Notes
+## Notes / not tested
 -

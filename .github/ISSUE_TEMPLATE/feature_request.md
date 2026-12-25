@@ -1,14 +1,14 @@
 name: Feature request
-description: Suggest an improvement for drawing, neography, OpenType rules, or mobile UX
+description: Suggest something new or an improvement
 title: "[Feature]: "
 labels: ["enhancement"]
 ---
 
-## Problem / Use Case
-Describe the script, workflow, or mobile editing problem this solves.
+## What do you want to do?
+The problem or workflow this helps with.
 
-## Proposed Solution
-How should it work in the UI, `:core` engine, or OpenType output?
+## Idea
+How you'd like it to work.
 
-## Alternatives Considered
-Any workarounds or alternative approaches you've tried.
+## Workarounds (optional)
+Anything you're doing right now to get around it.

@@ -1,27 +1,25 @@
 name: Bug report
-description: Report a crash, rendering issue, font I/O bug, or OpenType compiler bug
+description: Something broke, crashed, or exported wrong
 title: "[Bug]: "
 labels: ["bug"]
 ---
 
-## Summary
-A concise description of what went wrong.
+## What happened?
+A short description of the bug.
 
-## Steps to Reproduce
+## How to reproduce
 1.
 2.
 3.
 
-## Expected Behavior
-What should have happened?
+## What did you expect?
+What should have happened instead.
 
-## Actual Behavior
-What happened instead (include error banner text or `logcat` output if applicable)?
+## Details
+- Phone / Android version:
+- App version or commit:
+- File type (`.gs2`, `.ttf`, `.otf`, `.woff`):
+- Error text or logcat (if any):
 
-## Environment
-- Device / Android version:
-- App version / commit:
-- Font format / project type (`.gs2`, `.ttf`, `.otf`, `.woff`):
-
-## Sample Files / DSL / Rules
-If relevant, attach a minimal sample or paste the class expression / rule / raw `.fea`.
+## Sample (optional)
+Attach a small file or paste the rule / class expression / `.fea` snippet.
