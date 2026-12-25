@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
@@ -75,7 +76,7 @@ fun InsertFromGlyphSheet(
     var scaleSpec by remember { mutableStateOf(ResizeSpec()) }
     val font = project.settings.font
 
-    val candidates = remember(revision, tabIdx, query, targetItemId) {
+    val candidates = remember(revision, tabIdx, query, targetItemId, modeIdx) {
         val q = query.trim().lowercase()
         val list = mutableListOf<GlyphData>()
         if (tabIdx == 0 || tabIdx == 1) {
@@ -196,7 +197,7 @@ fun InsertFromGlyphSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 24.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth().weight(1f).then(if (showScaleControls) Modifier.heightIn(min = 120.dp) else Modifier)
                 ) {
                     items(candidates, key = { it.id }) { item ->
                         val isComp = item.id.startsWith("comp-")

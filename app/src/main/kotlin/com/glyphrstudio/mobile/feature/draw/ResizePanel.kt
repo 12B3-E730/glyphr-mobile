@@ -117,7 +117,7 @@ fun ResizeControls(
                 modifier = Modifier.padding(end = 2.dp)
             )
             Slider(
-                value = spec.scaleX.toFloat().coerceIn(0.25f, 2.0f),
+                value = spec.scaleX.toFloat().coerceIn(0.1f, 4.0f),
                 onValueChange = { v ->
                     val rounded = (v * 100f).roundToInt() / 100.0
                     onSpecChange(
@@ -125,7 +125,7 @@ fun ResizeControls(
                         else spec.copy(scaleX = rounded)
                     )
                 },
-                valueRange = 0.25f..2.0f,
+                valueRange = if (spec.scaleX in 0.25..2.0) 0.25f..2.0f else 0.1f..4.0f,
                 modifier = Modifier.weight(1f)
             )
             Surface(
@@ -178,12 +178,12 @@ fun ResizeControls(
             ) {
                 Text("Y", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                 Slider(
-                    value = spec.scaleY.toFloat().coerceIn(0.25f, 2.0f),
+                    value = spec.scaleY.toFloat().coerceIn(0.1f, 4.0f),
                     onValueChange = { v ->
                         val rounded = (v * 100f).roundToInt() / 100.0
                         onSpecChange(spec.copy(scaleY = rounded))
                     },
-                    valueRange = 0.25f..2.0f,
+                    valueRange = if (spec.scaleY in 0.25..2.0) 0.25f..2.0f else 0.1f..4.0f,
                     modifier = Modifier.weight(1f)
                 )
                 Surface(
@@ -257,7 +257,7 @@ fun ResizeControls(
                     onValueChange = { txt = it },
                     singleLine = true,
                     suffix = { Text("%") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     modifier = Modifier.fillMaxWidth()
                 )
             },

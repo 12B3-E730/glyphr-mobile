@@ -44,7 +44,7 @@ object Gs2ToFontFlux {
     ): String {
         val font = project.settings.font
         val upm = font.upm.coerceIn(16, 16384)
-        val normalizedFmt = format.lowercase().takeIf { it in setOf("ttf", "otf", "woff") } ?: "ttf"
+        val normalizedFmt = format.lowercase().takeIf { it in setOf("ttf", "otf", "cff", "woff") } ?: "ttf"
         val family = font.family.ifBlank { "GlyphrMobile" }
         val style = font.style.ifBlank { "Regular" }
         val psName = (family + "-" + style)
@@ -104,7 +104,8 @@ object Gs2ToFontFlux {
         capH: Int
     ): JsonObject = buildJsonObject {
         put("name", cg.name)
-        if (cg.unicode != null) put("unicode", cg.unicode)
+        val uc = cg.unicode
+        if (cg.name != ".notdef" && uc != null && uc > 0) put("unicode", uc)
         put("advanceWidth", cg.hmtxAdvanceWidth)
         if (cg.negativeAdvanceDelta < 0) {
             put("logicalAdvanceWidth", cg.logicalAdvanceWidth)
@@ -157,13 +158,15 @@ object Gs2ToFontFlux {
                 })
             }
             if (!emitted && cg.name == ".notdef") {
-                val h = capH.coerceAtLeast((upm * 0.5).roundToInt()).coerceAtLeast(300)
+                val x0 = (upm * 0.05).roundToInt().coerceAtLeast(1)
+                val x1 = (upm * 0.45).roundToInt().coerceAtLeast(x0 + 4)
+                val h = capH.coerceIn((upm * 0.3).roundToInt().coerceAtLeast(8), upm)
                 val isOtf = format == "otf" || format == "cff"
                 // Ensure .notdef box follows target winding (CW for TTF/WOFF, CCW for OTF/CFF)
                 val corners = if (isOtf) {
-                    listOf(50 to 0, 450 to 0, 450 to h, 50 to h)
+                    listOf(x0 to 0, x1 to 0, x1 to h, x0 to h)
                 } else {
-                    listOf(50 to 0, 50 to h, 450 to h, 450 to 0)
+                    listOf(x0 to 0, x0 to h, x1 to h, x1 to 0)
                 }
                 add(buildJsonArray {
                     add(buildJsonObject { put("type", "M"); put("x", corners[0].first); put("y", corners[0].second) })

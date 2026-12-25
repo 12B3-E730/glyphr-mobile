@@ -1,17 +1,19 @@
 # Glyphr Mobile
 
-An Android font editor for custom scripts, conlangs, and OpenType fonts. Works with **Glyphr Studio 2** (`.gs2`) project files.
+An Android font editor for building and editing OpenType fonts. Works with **Glyphr Studio 2** (`.gs2`) project files.
 
 ## Features
 
+- Set UPM, ascent, descent, cap/x-height, default advance width, line gap, and overshoot when creating a font or later in Settings
 - Draw and edit glyphs with Move, Node, Pen, Nib, Rectangle, Oval, and Anchor tools
-- Box-select, zoom loupe, grid snapping, symmetry guides, and linked components
-- Scale X/Y separately (with Keep Stroke Width), rotate, and flip path direction
+- Box-select, zoom loupe, grid snapping, symmetry guides, linked components, and per-glyph joining types
+- Scale X/Y separately (with Keep Stroke Width), rotate, flip path direction (with colorblind-safe direction arrows), and tweak exact width / LSB / RSB
 - Negative advance widths for spacing and combining marks
 - Searchable Unicode blocks (including PUA) and custom hex ranges
-- Visual builders for ligatures, contextual rules, anchors, kerning, and custom classes, plus an optional raw `.fea` editor
-- Import and export `.ttf`, `.otf`, `.woff`, and `.gs2` files
-- Preview text in LTR, RTL, and TTB in Type Lab
+- Editable visual builders for ligatures, contextual rules, anchors, kerning, and custom classes, plus an optional raw `.fea` editor
+- Import and export `.ttf`, `.otf`, `.woff`, and `.gs2` files (including large fonts)
+- Preview text in LTR, RTL, and TTB in Type Lab with Canvas and HarfBuzz rendering
+- Adaptive portrait and multi-pane landscape layouts, animations, and an interactive in-app guide
 - Material You dynamic colors, plus Cobalt, Paper, and OLED themes
 
 ## Build

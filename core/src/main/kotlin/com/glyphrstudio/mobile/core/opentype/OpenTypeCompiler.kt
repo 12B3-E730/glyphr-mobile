@@ -5,8 +5,10 @@ import com.glyphrstudio.mobile.core.geometry.ShapeResolver
 import com.glyphrstudio.mobile.core.model.GlyphAnchorData
 import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
+import com.glyphrstudio.mobile.core.model.JoiningType
 import com.glyphrstudio.mobile.core.model.RulePattern
 import com.glyphrstudio.mobile.core.model.WritingDirection
+import com.glyphrstudio.mobile.core.model.parseCodePointToken
 import com.glyphrstudio.mobile.core.shaper.ScriptShaper
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -125,6 +127,7 @@ object OpenTypeCompiler {
             .replace(Regex("[^A-Za-z0-9._]"), "_")
             .trim('_')
         val candidate = if (cleaned.isEmpty()) fallback else cleaned
+        if (candidate.isEmpty()) return "glyph"
         val validStart = if (candidate[0].isDigit() || candidate[0] == '.') "g_$candidate" else candidate
         return validStart.take(63)
     }
@@ -143,8 +146,14 @@ object OpenTypeCompiler {
     private fun isLatinOrPua(cp: Int): Boolean =
         cp in 0x0000..0x024F ||
             cp in 0x1E00..0x1EFF ||
+            cp in 0x2C60..0x2C7F ||
+            cp in 0xA720..0xA7FF ||
+            cp in 0xAB30..0xAB6F ||
             cp in 0xE000..0xF8FF ||
-            cp in 0xF0000..0xFFFFD
+            cp in 0xF0000..0xFFFFD ||
+            cp in 0x100000..0x10FFFD ||
+            cp in 0x10780..0x107BF ||
+            cp in 0x1DF00..0x1DFFF
 
     private fun isJoiningScriptCodePoint(cp: Int): Boolean =
         cp in 0x0600..0x06FF || // Arabic
@@ -196,6 +205,7 @@ object OpenTypeCompiler {
     fun compile(project: GlyphrProject, format: String = "ttf"): CompiledOpenType {
         val font = project.settings.font
         val upm = font.upm.coerceIn(16, 16384)
+        val defaultAdvance = font.resolvedDefaultAdvanceWidth()
         val isRtl = project.neography.writingDirection == WritingDirection.RTL
         val isTtb = project.neography.writingDirection == WritingDirection.TTB
         val diagnostics = mutableListOf<CompilerDiagnostic>()
@@ -218,7 +228,7 @@ object OpenTypeCompiler {
             glyphData: GlyphData?,
             preferredName: String,
             unicode: Int?,
-            fallbackAdvance: Double = upm * 0.5
+            fallbackAdvance: Double = defaultAdvance
         ): CompiledGlyph {
             val logicalAdv = glyphData?.advanceWidth ?: fallbackAdvance
             val roundedAdv = logicalAdv.roundToInt()
@@ -264,7 +274,7 @@ object OpenTypeCompiler {
 
         // Index 0: .notdef
         val notdef = project.glyphs["glyph-0x0"]
-        addGlyph(notdef?.id, notdef, ".notdef", 0, fallbackAdvance = upm * 0.5)
+        addGlyph(notdef?.id, notdef, ".notdef", 0, fallbackAdvance = defaultAdvance)
 
         // Encoded base glyphs
         project.glyphs.values.sortedBy { it.codePoint ?: Int.MAX_VALUE }.forEach { g ->
@@ -283,7 +293,7 @@ object OpenTypeCompiler {
         fun ensureCodePoint(cp: Int): CompiledGlyph {
             cpToGid[cp]?.let { return glyphs[it] }
             val pref = canonicalGlyphNameForCodePoint(cp)
-            val cg = addGlyph(null, null, pref, cp, fallbackAdvance = upm * 0.5)
+            val cg = addGlyph(null, null, pref, cp, fallbackAdvance = defaultAdvance)
             gdefClassByGid[cg.id] = GDEF_BASE
             return cg
         }
@@ -357,6 +367,14 @@ object OpenTypeCompiler {
                 val slots = lig.effectiveGsubSlots
                 // GSUB Type 2 (1-to-many multiple substitution)
                 if (slots.size == 1 && lig.gsubOut.isNotEmpty()) {
+                    if (RulePattern.containsPipeOperator(slots[0])) {
+                        diagnostics += CompilerDiagnostic(
+                            DiagnosticSeverity.WARNING,
+                            "REMOVED_PIPE_OPERATOR",
+                            "Multiple substitution ${lig.id} uses removed operator '|' and was skipped."
+                        )
+                        return@forEach
+                    }
                     val srcNames = RulePattern.expandSlotToGlyphNames(
                         slots[0], resolvedGlyphClasses, nameToGid.keys, { cp -> cpToName[cp] ?: ensureCodePoint(cp).name }, universeNames
                     )
@@ -589,11 +607,12 @@ object OpenTypeCompiler {
             }
         }
 
-        // Route explicit positionalAlternatives: joining script -> direct tag; Latin/PUA -> calt/rclt!
+        // Route explicit positionalAlternatives: joining script -> direct tag; non-joining/Latin/PUA -> calt/rclt!
+        val scriptIsJoining = project.neography.scriptType.lowercase() in JOINING_SCRIPT_TYPES
         for ((tag, baseCp, posCg) in posEntries) {
             val baseGid = cpToGid[baseCp] ?: continue
-            val isJoining = isJoiningScriptCodePoint(baseCp)
-            if (!isJoining && isLatinOrPua(baseCp)) {
+            val isJoining = scriptIsJoining || isJoiningScriptCodePoint(baseCp)
+            if (!isJoining) {
                 autoPuaPositional += Triple(tag, baseGid, posCg.id)
             } else {
                 autoPosByTag.getOrPut(tag) { mutableListOf() }.add(baseGid to posCg.id)
@@ -613,8 +632,45 @@ object OpenTypeCompiler {
         // -------------------------------------------------------------------
         val gsubLookups = mutableListOf<LookupDraft>()
         val gsubHelperLookups = mutableListOf<JsonObject>() // unreferenced helper lookups appended at end
-        val baseGidsWithPos = (autoPuaPositional.map { it.second } + autoPosByTag.values.flatten().map { it.first }).distinct().sorted()
-        val allJoiningBases = if (baseGidsWithPos.isNotEmpty()) baseGidsWithPos else emptyList()
+        val normalizedJoiningTypes = mutableMapOf<Int, JoiningType>()
+        for ((k, v) in project.neography.joiningTypes) {
+            parseCodePointToken(k.removePrefix("glyph-"))?.let { normalizedJoiningTypes[it] = v }
+        }
+        fun joinTypeForBaseGid(baseGid: Int): JoiningType {
+            val cp = glyphs.getOrNull(baseGid)?.unicode ?: return JoiningType.DUAL
+            return normalizedJoiningTypes[cp] ?: JoiningType.DUAL
+        }
+        val joinsBeforeSet = sortedSetOf<Int>()
+        val joinsAfterSet = sortedSetOf<Int>()
+        for ((tag, baseGid, subGid) in autoPuaPositional) {
+            val jt = joinTypeForBaseGid(baseGid)
+            if (jt == JoiningType.NON) continue
+            // A preceding glyph connects into the current glyph if it joins forward (DUAL or LEFT).
+            if ((jt == JoiningType.DUAL || jt == JoiningType.LEFT) && tag in setOf("init", "medi", "med2")) {
+                joinsBeforeSet += baseGid
+                joinsBeforeSet += subGid
+            }
+            // A following glyph connects back into the current glyph if it joins backward (DUAL or RIGHT).
+            if ((jt == JoiningType.DUAL || jt == JoiningType.RIGHT) && tag in setOf("medi", "fina", "med2", "fin2", "fin3")) {
+                joinsAfterSet += baseGid
+                joinsAfterSet += subGid
+            }
+            if (jt == JoiningType.DUAL || jt == JoiningType.LEFT) joinsBeforeSet += baseGid
+            if (jt == JoiningType.DUAL || jt == JoiningType.RIGHT) joinsAfterSet += baseGid
+        }
+        for ((_, pairs) in autoPosByTag) {
+            for ((b, s) in pairs) {
+                val jt = joinTypeForBaseGid(b)
+                if (jt != JoiningType.NON) {
+                    joinsBeforeSet += b; joinsBeforeSet += s
+                    joinsAfterSet += b; joinsAfterSet += s
+                }
+            }
+        }
+        val baseGidsWithPos = (joinsBeforeSet + joinsAfterSet).distinct().sorted()
+        val allJoiningBases = baseGidsWithPos
+        val joinsBeforeGids = if (joinsBeforeSet.isNotEmpty()) joinsBeforeSet.toList() else allJoiningBases
+        val joinsAfterGids = if (joinsAfterSet.isNotEmpty()) joinsAfterSet.toList() else allJoiningBases
 
         // 6a. Helper: SingleSubst (Type 1)
         fun makeSingleSubstSubtable(pairs: List<Pair<Int, Int>>): JsonObject? {
@@ -687,8 +743,11 @@ object OpenTypeCompiler {
         if (autoPuaPositional.isNotEmpty() && allJoiningBases.isNotEmpty()) {
             val targetFeature = if (isRtl) "rclt" else "calt"
             val mediPairs = autoPuaPositional.filter { it.first == "medi" || it.first == "med2" }.map { it.second to it.third }
+                .filter { joinTypeForBaseGid(it.first) == JoiningType.DUAL }
             val initPairs = autoPuaPositional.filter { it.first == "init" }.map { it.second to it.third }
+                .filter { joinTypeForBaseGid(it.first) in setOf(JoiningType.DUAL, JoiningType.LEFT) }
             val finaPairs = autoPuaPositional.filter { it.first == "fina" || it.first == "fin2" || it.first == "fin3" }.map { it.second to it.third }
+                .filter { joinTypeForBaseGid(it.first) in setOf(JoiningType.DUAL, JoiningType.RIGHT) }
             val isolPairs = autoPuaPositional.filter { it.first == "isol" }.map { it.second to it.third }
 
             val allGidsInvolved = autoPuaPositional.flatMap { listOf(it.second, it.third) }
@@ -704,7 +763,7 @@ object OpenTypeCompiler {
                         put("format", 1)
                         put("coverage", coverageJson(clean.map { it.first }))
                         put("backtrackCoverages", buildJsonArray {})
-                        put("lookaheadCoverages", buildJsonArray { add(coverageJson(allJoiningBases)) })
+                        put("lookaheadCoverages", buildJsonArray { add(coverageJson(joinsAfterGids)) })
                         put("substituteGlyphIDs", buildJsonArray { clean.forEach { add(it.second) } })
                     }
                     gsubLookups += LookupDraft(
@@ -729,13 +788,13 @@ object OpenTypeCompiler {
                 val chainedSub = buildJsonObject {
                     put("format", 3)
                     put("backtrackCoverages", buildJsonArray {
-                        if (useBack) add(coverageJson(allJoiningBases))
+                        if (useBack) add(coverageJson(joinsBeforeGids))
                     })
                     put("inputCoverages", buildJsonArray {
                         add(coverageJson(clean.map { it.first }))
                     })
                     put("lookaheadCoverages", buildJsonArray {
-                        if (useAhead) add(coverageJson(allJoiningBases))
+                        if (useAhead) add(coverageJson(joinsAfterGids))
                     })
                     put("seqLookupRecords", buildJsonArray {
                         add(buildJsonObject {
@@ -897,11 +956,19 @@ object OpenTypeCompiler {
         val multRulesByFeature = linkedMapOf<String, MutableList<Pair<Int, List<Int>>>>()
         for ((lig, ligCg, combos) in ligatureEntries) {
             val feat = (project.neography.ligatureFeatures[lig.id] ?: "liga").lowercase()
-            if (lig.gsubOut.isNotEmpty() && combos.size == 1) {
+            if (lig.effectiveGsubSlots.size == 1 && lig.gsubOut.isNotEmpty()) {
                 val outGids = lig.gsubOut.mapNotNull { tok ->
-                    nameToGid[tok] ?: resolveBaseGlyphName(tok)?.let(nameToGid::get)
+                    nameToGid[tok]
+                        ?: parseCodePointToken(tok)?.let { cp -> cpToGid[cp] ?: ensureCodePoint(cp).id }
+                        ?: resolveBaseGlyphName(tok)?.let(nameToGid::get)
                 }
-                if (outGids.isNotEmpty()) {
+                if (outGids.isEmpty()) {
+                    diagnostics += CompilerDiagnostic(
+                        DiagnosticSeverity.WARNING,
+                        "EMPTY_LIGATURE",
+                        "Multiple substitution ${lig.id} output resolved to no glyphs and was skipped."
+                    )
+                } else {
                     for (srcName in combos[0]) {
                         val srcGid = nameToGid[srcName] ?: continue
                         multRulesByFeature.getOrPut(feat) { mutableListOf() }.add(srcGid to outGids)
@@ -972,11 +1039,12 @@ object OpenTypeCompiler {
                         multiEntries.forEach { (_, alts) -> add(buildJsonArray { alts.forEach { add(it) } }) }
                     })
                 }
+                val altFlag = if (lookupUsesMarkGlyphs(multiEntries.flatMap { listOf(it.key) + it.value })) 0 else FLAG_IGNORE_MARKS
                 gsubLookups += LookupDraft(
                     table = "GSUB",
                     feature = "ss01",
                     lookupType = 3,
-                    lookupFlag = FLAG_IGNORE_MARKS,
+                    lookupFlag = altFlag,
                     subtables = listOf(sub),
                     feaLines = multiEntries.map { (base, alts) ->
                         "sub ${glyphs[base].name} from [${alts.joinToString(" ") { glyphs[it].name }}];"
@@ -1262,6 +1330,7 @@ object OpenTypeCompiler {
 
             for ((kId, kg) in project.kerning) {
                 val feat = kg.featureTag.lowercase().takeIf { it in setOf("kern", "vkrn", "dist") } ?: "kern"
+                val isVkrn = feat == "vkrn"
                 val kVal = kg.value.roundToInt().coerceIn(-32768, 32767)
                 val dx = kg.deltaX.roundToInt().coerceIn(-32768, 32767)
                 val dy = kg.deltaY.roundToInt().coerceIn(-32768, 32767)
@@ -1305,10 +1374,12 @@ object OpenTypeCompiler {
                         continue
                     }
 
+                    val rawAdv = if (kg.sequence.size == 1) dAdv else (kVal + kg.deltaAdvance.roundToInt()).coerceIn(-32768, 32767)
                     val targetDelta = ValueDelta(
                         xPlace = dx,
                         yPlace = dy,
-                        xAdv = if (kg.sequence.size == 1) dAdv else (kVal + kg.deltaAdvance.roundToInt()).coerceIn(-32768, 32767)
+                        xAdv = if (isVkrn) 0 else rawAdv,
+                        yAdv = if (isVkrn) rawAdv else 0
                     )
                     if (targetDelta.isZero) continue
 
@@ -1390,7 +1461,12 @@ object OpenTypeCompiler {
                 if (leftSlots.isEmpty() || rightSlots.isEmpty()) {
                     // Single-glyph positioning nudge fallback
                     if (kg.leftGroup.isNotEmpty() && (dx != 0 || dy != 0 || dAdv != 0)) {
-                        val delta = ValueDelta(dx, dy, dAdv)
+                        val delta = ValueDelta(
+                            xPlace = dx,
+                            yPlace = dy,
+                            xAdv = if (isVkrn) 0 else dAdv,
+                            yAdv = if (isVkrn) dAdv else 0
+                        )
                         val gids = kg.leftGroup.flatMap {
                             RulePattern.expandSlotToGlyphNames(it, resolvedGlyphClasses, nameToGid.keys, { cp -> cpToName[cp] ?: ensureCodePoint(cp).name }, universeNames)
                         }.mapNotNull(nameToGid::get).distinct()
@@ -1400,7 +1476,13 @@ object OpenTypeCompiler {
                     continue
                 }
 
-                val pairDelta = ValueDelta(xPlace = dx, yPlace = dy, xAdv = (kVal + kg.deltaAdvance.roundToInt()).coerceIn(-32768, 32767))
+                val pairRawAdv = (kVal + kg.deltaAdvance.roundToInt()).coerceIn(-32768, 32767)
+                val pairDelta = ValueDelta(
+                    xPlace = dx,
+                    yPlace = dy,
+                    xAdv = if (isVkrn) 0 else pairRawAdv,
+                    yAdv = if (isVkrn) pairRawAdv else 0
+                )
                 if (pairDelta.isZero) continue
                 val lGids = leftSlots.flatMap {
                     RulePattern.expandSlotToGlyphNames(it, resolvedGlyphClasses, nameToGid.keys, { cp -> cpToName[cp] ?: ensureCodePoint(cp).name }, universeNames)
@@ -1717,7 +1799,9 @@ object OpenTypeCompiler {
         val oldToNew = IntArray(featureRecords.size)
         order.forEachIndexed { newIdx, oldIdx -> oldToNew[oldIdx] = newIdx }
 
-        // Ensure DFLT always exists so HarfBuzz picks up features for PUA and neutral scripts
+        // Ensure DFLT always exists so HarfBuzz picks up features for PUA and neutral scripts,
+        // and inherit DFLT defaultLangSys features into non-DFLT scripts (e.g. latn from .loclXXX)
+        // because HarfBuzz does NOT fall back from latn to DFLT.
         if ("DFLT" !in scriptLangToFeats) {
             val allDefault = featureRecords.indices.filter { oldIdx ->
                 scriptLangToFeats.values.any { m -> oldIdx in m[null].orEmpty() }
@@ -1726,10 +1810,11 @@ object OpenTypeCompiler {
                 scriptLangToFeats["DFLT"] = linkedMapOf(null to allDefault.toMutableList())
             }
         }
-        // Mirror default features onto latn if any non-DFLT script needed? DFLT covers all scripts unless latn present.
+        val dfltBaseOldIdxs = scriptLangToFeats["DFLT"]?.get(null).orEmpty()
         val scriptsJson = buildJsonArray {
             for ((scriptTag, langMap) in scriptLangToFeats) {
-                val defIdxs = langMap[null].orEmpty().map { oldToNew[it] }.distinct().sorted()
+                val inheritedBase = if (scriptTag == "DFLT") langMap[null].orEmpty() else (langMap[null].orEmpty() + dfltBaseOldIdxs)
+                val defIdxs = inheritedBase.map { oldToNew[it] }.distinct().sorted()
                 val langRecords = langMap.entries.filter { it.key != null }.sortedBy { it.key!! }
                 add(buildJsonObject {
                     put("scriptTag", scriptTag.padEnd(4, ' ').take(4))
@@ -1743,7 +1828,7 @@ object OpenTypeCompiler {
                         }
                         put("langSysRecords", buildJsonArray {
                             for ((langTag, idxs) in langRecords) {
-                                val mapped = (idxs + langMap[null].orEmpty()).map { oldToNew[it] }.distinct().sorted()
+                                val mapped = (idxs + inheritedBase).map { oldToNew[it] }.distinct().sorted()
                                 add(buildJsonObject {
                                     put("langSysTag", langTag!!.padEnd(4, ' ').take(4))
                                     put("langSys", buildJsonObject {
@@ -1882,6 +1967,10 @@ object OpenTypeCompiler {
         for ((anchor, names) in markFilteringGidsByClass) {
             appendLine("@MARK_$anchor = [${names.joinToString(" ")}];")
         }
+        if (markFilteringGidsByClass.isNotEmpty()) {
+            val allNames = markFilteringGidsByClass.values.flatten().distinct()
+            appendLine("@MARK_ALL = [${allNames.joinToString(" ")}];")
+        }
         if (resolvedClasses.isNotEmpty() || allJoiningBases.isNotEmpty() || markFilteringGidsByClass.isNotEmpty()) {
             appendLine()
         }
@@ -1910,7 +1999,10 @@ object OpenTypeCompiler {
                         if (d.lookupFlag and FLAG_IGNORE_LIGATURES != 0) add("IgnoreLigatures")
                         if (d.lookupFlag and FLAG_IGNORE_MARKS != 0) add("IgnoreMarks")
                         if (d.lookupFlag and FLAG_USE_MARK_FILTERING_SET != 0 && d.markFilteringSet != null) {
-                            add("UseMarkFilteringSet @MARK_${markFilteringGidsByClass.keys.elementAtOrNull(d.markFilteringSet!!) ?: "top"}")
+                            val idx = d.markFilteringSet!!
+                            val clsName = if (idx == 0) "@MARK_ALL"
+                            else "@MARK_${markFilteringGidsByClass.keys.elementAtOrNull(idx - 1) ?: "ALL"}"
+                            add("UseMarkFilteringSet $clsName")
                         }
                     }
                     if (flags.isNotEmpty()) appendLine("  lookupflag ${flags.joinToString(" ")};")
@@ -1945,20 +2037,60 @@ object OpenTypeCompiler {
         diagnostics: MutableList<CompilerDiagnostic>
     ) {
         val localClasses = resolvedClasses.toMutableMap()
+        val gidToName = nameToGid.entries.associate { (k, v) -> v to k }
         var currentFeature: String? = null
+        var braceDepth = 0
         var currentFlag = 0
-        val rawSubPairs = mutableMapOf<String, MutableList<Pair<Int, Int>>>()
-        val rawMultRules = mutableMapOf<String, MutableList<Pair<Int, List<Int>>>>()
-        val rawAltRules = mutableMapOf<String, MutableList<Pair<Int, List<Int>>>>()
-        val rawLigaRules = mutableMapOf<String, MutableList<Pair<List<Int>, Int>>>()
-        val rawPosPairs = mutableMapOf<String, MutableList<Triple<Int, Int, Int>>>()
-        val rawSinglePos = mutableMapOf<String, MutableList<Pair<Int, ValueDelta>>>()
+        val rawSubPairs = mutableMapOf<Pair<String, Int>, MutableList<Pair<Int, Int>>>()
+        val rawMultRules = mutableMapOf<Pair<String, Int>, MutableList<Pair<Int, List<Int>>>>()
+        val rawAltRules = mutableMapOf<Pair<String, Int>, MutableList<Pair<Int, List<Int>>>>()
+        val rawLigaRules = mutableMapOf<Pair<String, Int>, MutableList<Pair<List<Int>, Int>>>()
+        val rawPosPairs = mutableMapOf<Pair<String, Int>, MutableList<Triple<Int, Int, Int>>>()
+        val rawSinglePos = mutableMapOf<Pair<String, Int>, MutableList<Pair<Int, ValueDelta>>>()
 
-        fun resolveTokens(tok: String): List<Int> =
+        fun tokenizeFeaList(raw: String): List<String> {
+            val out = mutableListOf<String>()
+            var i = 0
+            while (i < raw.length) {
+                while (i < raw.length && raw[i].isWhitespace()) i++
+                if (i >= raw.length) break
+                if (raw[i] == '[') {
+                    val end = raw.indexOf(']', i + 1)
+                    if (end >= 0) {
+                        out += raw.substring(i, end + 1)
+                        i = end + 1
+                    } else {
+                        out += raw.substring(i)
+                        break
+                    }
+                } else {
+                    val start = i
+                    while (i < raw.length && !raw[i].isWhitespace()) i++
+                    out += raw.substring(start, i)
+                }
+            }
+            return out
+        }
+
+        fun resolveTokens(tok: String, visited: MutableSet<String> = mutableSetOf()): List<Int> =
             when {
-                tok.startsWith("@") -> localClasses[tok.removePrefix("@")].orEmpty().mapNotNull(nameToGid::get)
+                tok.startsWith("@") -> {
+                    val cName = tok.removePrefix("@")
+                    if (!visited.add(cName)) {
+                        diagnostics += CompilerDiagnostic(
+                            DiagnosticSeverity.WARNING,
+                            "CLASS_CYCLE",
+                            "Cyclic class reference @$cName in raw .fea was skipped."
+                        )
+                        emptyList()
+                    } else {
+                        val res = localClasses[cName].orEmpty().flatMap { resolveTokens(it, visited) }
+                        visited.remove(cName)
+                        res
+                    }
+                }
                 tok.startsWith("[") && tok.endsWith("]") ->
-                    tok.substring(1, tok.lastIndex).trim().split(Regex("\\s+")).flatMap(::resolveTokens)
+                    tokenizeFeaList(tok.substring(1, tok.lastIndex).trim()).flatMap { resolveTokens(it, visited) }
                 else -> listOfNotNull(nameToGid[tok])
             }
 
@@ -1979,12 +2111,21 @@ object OpenTypeCompiler {
             val featOpen = Regex("^feature\\s+([A-Za-z0-9]{4})\\s*\\{").find(line)
             if (featOpen != null) {
                 currentFeature = featOpen.groupValues[1]
+                braceDepth = 1
                 currentFlag = 0
                 continue
             }
+            if (Regex("^lookup\\s+[A-Za-z0-9_.]+\\s*\\{").containsMatchIn(line) && currentFeature != null) {
+                braceDepth++
+                continue
+            }
             if (line.startsWith("}") && currentFeature != null) {
-                currentFeature = null
-                currentFlag = 0
+                braceDepth--
+                if (braceDepth <= 0) {
+                    currentFeature = null
+                    braceDepth = 0
+                    currentFlag = 0
+                }
                 continue
             }
             if (line.startsWith("lookupflag ")) {
@@ -1996,55 +2137,56 @@ object OpenTypeCompiler {
                 continue
             }
             val feat = currentFeature ?: continue
+            val key = feat to currentFlag
             val subFromMatch = Regex("^sub\\s+(\\S+)\\s+from\\s+\\[([^]]*)];?$").matchEntire(line)
             if (subFromMatch != null) {
                 val srcGids = resolveTokens(subFromMatch.groupValues[1])
-                val alts = subFromMatch.groupValues[2].trim().split(Regex("\\s+")).flatMap(::resolveTokens)
+                val alts = tokenizeFeaList(subFromMatch.groupValues[2].trim()).flatMap { resolveTokens(it) }
                 if (srcGids.isNotEmpty() && alts.isNotEmpty()) {
-                    srcGids.forEach { rawAltRules.getOrPut(feat) { mutableListOf() }.add(it to alts) }
+                    srcGids.forEach { rawAltRules.getOrPut(key) { mutableListOf() }.add(it to alts) }
                 }
                 continue
             }
             val subMatch = Regex("^sub\\s+(.+?)\\s+by\\s+(.+?);?$").matchEntire(line)
             if (subMatch != null) {
-                val lhsToks = subMatch.groupValues[1].trim().split(Regex("\\s+"))
-                val rhsToks = subMatch.groupValues[2].trim().split(Regex("\\s+"))
+                val lhsToks = tokenizeFeaList(subMatch.groupValues[1].trim())
+                val rhsToks = tokenizeFeaList(subMatch.groupValues[2].trim())
                 if (lhsToks.size >= 2 && rhsToks.size == 1) {
                     val outGid = resolveTokens(rhsToks[0]).firstOrNull()
                     if (outGid != null) {
-                        val seqSlots = lhsToks.map(::resolveTokens)
+                        val seqSlots = lhsToks.map { resolveTokens(it) }
                         if (seqSlots.all { it.isNotEmpty() }) {
                             var acc = listOf(emptyList<Int>())
                             for (s in seqSlots) acc = acc.flatMap { p -> s.map { p + it } }.take(256)
-                            acc.forEach { rawLigaRules.getOrPut(feat) { mutableListOf() }.add(it to outGid) }
+                            acc.forEach { rawLigaRules.getOrPut(key) { mutableListOf() }.add(it to outGid) }
                         }
                     }
                 } else if (lhsToks.size == 1 && rhsToks.size >= 2) {
                     val lGids = resolveTokens(lhsToks[0])
-                    val outGids = rhsToks.flatMap(::resolveTokens)
+                    val outGids = rhsToks.flatMap { resolveTokens(it) }
                     if (outGids.size >= 2) {
-                        lGids.forEach { rawMultRules.getOrPut(feat) { mutableListOf() }.add(it to outGids) }
+                        lGids.forEach { rawMultRules.getOrPut(key) { mutableListOf() }.add(it to outGids) }
                     }
                 } else if (lhsToks.size == 1 && rhsToks.size == 1) {
                     val lGids = resolveTokens(lhsToks[0])
                     val rGid = resolveTokens(rhsToks[0]).firstOrNull()
                     if (rGid != null) {
-                        lGids.forEach { rawSubPairs.getOrPut(feat) { mutableListOf() }.add(it to rGid) }
+                        lGids.forEach { rawSubPairs.getOrPut(key) { mutableListOf() }.add(it to rGid) }
                     }
                 }
                 continue
             }
-            val posPairMatch = Regex("^pos\\s+(\\S+)\\s+(\\S+)\\s+(-?\\d+);?$").matchEntire(line)
+            val posPairMatch = Regex("^pos\\s+(\\[[^]]*]|\\S+)\\s+(\\[[^]]*]|\\S+)\\s+(-?\\d+);?$").matchEntire(line)
             if (posPairMatch != null) {
                 val lGids = resolveTokens(posPairMatch.groupValues[1])
                 val rGids = resolveTokens(posPairMatch.groupValues[2])
                 val v = posPairMatch.groupValues[3].toIntOrNull() ?: continue
                 for (lg in lGids) for (rg in rGids) {
-                    rawPosPairs.getOrPut(feat) { mutableListOf() }.add(Triple(lg, rg, v))
+                    rawPosPairs.getOrPut(key) { mutableListOf() }.add(Triple(lg, rg, v))
                 }
                 continue
             }
-            val posSingleMatch = Regex("^pos\\s+(\\S+)\\s+<(-?\\d+)\\s+(-?\\d+)\\s+(-?\\d+)\\s+(-?\\d+)>;?$").matchEntire(line)
+            val posSingleMatch = Regex("^pos\\s+(\\[[^]]*]|\\S+)\\s+<(-?\\d+)\\s+(-?\\d+)\\s+(-?\\d+)\\s+(-?\\d+)>;?$").matchEntire(line)
             if (posSingleMatch != null) {
                 val gids = resolveTokens(posSingleMatch.groupValues[1])
                 val delta = ValueDelta(
@@ -2053,35 +2195,37 @@ object OpenTypeCompiler {
                     xAdv = posSingleMatch.groupValues[4].toIntOrNull() ?: 0,
                     yAdv = posSingleMatch.groupValues[5].toIntOrNull() ?: 0
                 )
-                if (!delta.isZero) gids.forEach { rawSinglePos.getOrPut(feat) { mutableListOf() }.add(it to delta) }
+                if (!delta.isZero) gids.forEach { rawSinglePos.getOrPut(key) { mutableListOf() }.add(it to delta) }
             }
         }
 
-        for ((feat, pairs) in rawSubPairs) {
+        for ((featFlag, pairs) in rawSubPairs) {
+            val (feat, flag) = featFlag
             val clean = pairs.distinctBy { it.first }.sortedBy { it.first }
             if (clean.isEmpty()) continue
             gsubDrafts += LookupDraft(
                 table = "GSUB",
                 feature = feat,
                 lookupType = 1,
-                lookupFlag = currentFlag,
+                lookupFlag = flag,
                 subtables = listOf(buildJsonObject {
                     put("format", 2)
                     put("coverage", coverageJson(clean.map { it.first }))
                     put("substituteGlyphIDs", buildJsonArray { clean.forEach { add(it.second) } })
                 }),
-                feaLines = clean.map { (f, t) -> "sub $f by $t;" },
+                feaLines = clean.map { (f, t) -> "sub ${gidToName[f] ?: f} by ${gidToName[t] ?: t};" },
                 ruleCount = clean.size
             )
         }
-        for ((feat, rules) in rawMultRules) {
+        for ((featFlag, rules) in rawMultRules) {
+            val (feat, flag) = featFlag
             val clean = rules.distinctBy { it.first }.sortedBy { it.first }
             if (clean.isEmpty()) continue
             gsubDrafts += LookupDraft(
                 table = "GSUB",
                 feature = feat,
                 lookupType = 2,
-                lookupFlag = currentFlag,
+                lookupFlag = flag,
                 subtables = listOf(buildJsonObject {
                     put("format", 1)
                     put("coverage", coverageJson(clean.map { it.first }))
@@ -2091,14 +2235,15 @@ object OpenTypeCompiler {
                 ruleCount = clean.size
             )
         }
-        for ((feat, rules) in rawAltRules) {
+        for ((featFlag, rules) in rawAltRules) {
+            val (feat, flag) = featFlag
             val clean = rules.distinctBy { it.first }.sortedBy { it.first }
             if (clean.isEmpty()) continue
             gsubDrafts += LookupDraft(
                 table = "GSUB",
                 feature = feat,
                 lookupType = 3,
-                lookupFlag = currentFlag,
+                lookupFlag = flag,
                 subtables = listOf(buildJsonObject {
                     put("format", 1)
                     put("coverage", coverageJson(clean.map { it.first }))
@@ -2108,7 +2253,8 @@ object OpenTypeCompiler {
                 ruleCount = clean.size
             )
         }
-        for ((feat, rules) in rawLigaRules) {
+        for ((featFlag, rules) in rawLigaRules) {
+            val (feat, flag) = featFlag
             val clean = rules.distinctBy { it.first }.sortedByDescending { it.first.size }
             val byFirst = sortedMapOf<Int, MutableList<Pair<List<Int>, Int>>>()
             clean.forEach { byFirst.getOrPut(it.first[0]) { mutableListOf() }.add(it) }
@@ -2116,7 +2262,7 @@ object OpenTypeCompiler {
                 table = "GSUB",
                 feature = feat,
                 lookupType = 4,
-                lookupFlag = FLAG_IGNORE_MARKS,
+                lookupFlag = flag,
                 subtables = listOf(buildJsonObject {
                     put("format", 1)
                     put("coverage", coverageJson(byFirst.keys.toList()))
@@ -2140,7 +2286,8 @@ object OpenTypeCompiler {
                 ruleCount = clean.size
             )
         }
-        for ((feat, entries) in rawSinglePos) {
+        for ((featFlag, entries) in rawSinglePos) {
+            val (feat, flag) = featFlag
             val clean = entries.distinctBy { it.first }.sortedBy { it.first }
             var vf = 0
             clean.forEach { vf = vf or it.second.valueFormat }
@@ -2148,7 +2295,7 @@ object OpenTypeCompiler {
                 table = "GPOS",
                 feature = feat,
                 lookupType = 1,
-                lookupFlag = 0,
+                lookupFlag = flag,
                 subtables = listOf(buildJsonObject {
                     put("format", 2)
                     put("coverage", coverageJson(clean.map { it.first }))
@@ -2160,7 +2307,8 @@ object OpenTypeCompiler {
                 ruleCount = clean.size
             )
         }
-        for ((feat, triples) in rawPosPairs) {
+        for ((featFlag, triples) in rawPosPairs) {
+            val (feat, flag) = featFlag
             val byFirst = sortedMapOf<Int, MutableList<Pair<Int, Int>>>()
             triples.distinctBy { it.first to it.second }.forEach { (l, r, v) ->
                 byFirst.getOrPut(l) { mutableListOf() }.add(r to v)
@@ -2169,7 +2317,7 @@ object OpenTypeCompiler {
                 table = "GPOS",
                 feature = feat,
                 lookupType = 2,
-                lookupFlag = 0,
+                lookupFlag = flag,
                 subtables = listOf(buildJsonObject {
                     put("format", 1)
                     put("coverage", coverageJson(byFirst.keys.toList()))

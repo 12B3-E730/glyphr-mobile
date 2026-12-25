@@ -15,17 +15,27 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.rememberScrollState
+import com.glyphrstudio.mobile.ui.designsystem.StudioMotion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -71,11 +81,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.graphics.luminance
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -91,6 +106,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -110,13 +126,19 @@ import com.glyphrstudio.mobile.core.model.ControlPointData
 import com.glyphrstudio.mobile.core.model.CoordData
 import com.glyphrstudio.mobile.core.model.GlyphAnchorData
 import com.glyphrstudio.mobile.core.model.GlyphData
+import com.glyphrstudio.mobile.core.model.JoiningType
 import com.glyphrstudio.mobile.core.model.PathData
 import com.glyphrstudio.mobile.core.model.PathPointData
 import com.glyphrstudio.mobile.core.model.ScaleAnchor
 import com.glyphrstudio.mobile.core.model.SymmetryMode
+import com.glyphrstudio.mobile.core.model.WritingDirection
 import com.glyphrstudio.mobile.core.model.canonicalGlyphId
+import com.glyphrstudio.mobile.core.model.parseCodePointToken
 import com.glyphrstudio.mobile.core.shaper.ScriptShaper
+import com.glyphrstudio.mobile.feature.tutorial.TutorialTipBanner
+import com.glyphrstudio.mobile.feature.tutorial.TutorialTips
 import com.glyphrstudio.mobile.ui.designsystem.GlyphThumbnail
+import com.glyphrstudio.mobile.ui.designsystem.LocalStudioLayoutInfo
 import com.glyphrstudio.mobile.ui.designsystem.StudioFloatingDock
 import com.glyphrstudio.mobile.ui.designsystem.StudioIcons
 import com.glyphrstudio.mobile.ui.designsystem.StudioSegmentedGroup
@@ -161,7 +183,16 @@ fun DrawStudioScreen(
     val glyph = vm.ensureGlyphExists(itemId) ?: return
     val font = project.settings.font
     val haptics = LocalHapticFeedback.current
-    val isLandscape = LocalConfiguration.current.screenWidthDp >= 600
+    val densityPx = LocalDensity.current.density
+    val touchSlopPx = LocalViewConfiguration.current.touchSlop
+    val layoutInfo = LocalStudioLayoutInfo.current
+    val isLandscape = layoutInfo.isLandscape
+    val isCompactLandscape = layoutInfo.isCompactLandscape
+    val itemHistory = vm.historyFor(itemId)
+    // Read reactive historyVersion so Undo/Redo button enabled states always recompose immediately.
+    val historyVer = vm.historyVersion
+    val canUndo = remember(itemId, historyVer) { itemHistory.canUndo }
+    val canRedo = remember(itemId, historyVer) { itemHistory.canRedo }
 
     var activeTool by remember { mutableStateOf(DrawTool.NODE) }
     var selectedShapeIdx by remember(itemId) { mutableStateOf<Int?>(null) }
@@ -173,7 +204,7 @@ fun DrawStudioScreen(
     var marqueeEndFont by remember(itemId) { mutableStateOf<Vec2?>(null) }
     var marqueeActive by remember(itemId) { mutableStateOf(false) }
     var activeAnchorName by remember { mutableStateOf("top") }
-    var showInspector by remember { mutableStateOf(false) }
+    var showInspector by remember(layoutInfo.layout) { mutableStateOf(layoutInfo.autoOpenInspector) }
     var showFilmstrip by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showFormsToggle by remember(itemId) { mutableStateOf(false) }
@@ -196,7 +227,7 @@ fun DrawStudioScreen(
     var zoom by remember(itemId) { mutableFloatStateOf(0.45f) }
     var panX by remember(itemId) { mutableFloatStateOf(240f) }
     var panY by remember(itemId) { mutableFloatStateOf(900f) }
-    var didAutoFit by remember(itemId) { mutableStateOf(false) }
+    var didAutoFit by remember(itemId, isLandscape) { mutableStateOf(false) }
 
     // Live stroke / pen / loupe states
     val brushSamples = remember { mutableStateListOf<Vec2>() }
@@ -287,10 +318,9 @@ fun DrawStudioScreen(
     val hasPosVariants = remember(vm.revision, baseCodePoint) {
         baseCodePoint != null && project.positionalAlternatives.values.any { it.positional?.target == baseCodePoint }
     }
-    val isRtlOrAbjad = project.neography.writingDirection == com.glyphrstudio.mobile.core.model.WritingDirection.RTL ||
-        project.neography.scriptType.equals("abjad", ignoreCase = true)
+    val isRtlOrJoining = project.neography.writingDirection == WritingDirection.RTL
     val showFormsStrip = baseCodePoint != null && baseCodePoint > 0 &&
-        (glyph.positional != null || hasPosVariants || isRtlOrAbjad || showFormsToggle)
+        (glyph.positional != null || hasPosVariants || isRtlOrJoining || showFormsToggle)
 
     fun cancelResize() {
         resizeSnapshot?.let { snap ->
@@ -303,8 +333,12 @@ fun DrawStudioScreen(
 
     fun applyResize() {
         resizeSnapshot?.let { snap ->
-            vm.activeDrawHistory.push(snap)
-            vm.markDirtyAndScheduleSave()
+            val current = vm.currentProject?.getItem(itemId)
+            if (current != null && current != snap) {
+                vm.historyFor(itemId).push(snap)
+                vm.notifyHistoryChanged()
+                vm.markDirtyAndScheduleSave()
+            }
         }
         showResizePanel = false
         resizeSnapshot = null
@@ -322,21 +356,138 @@ fun DrawStudioScreen(
 
     fun applyRotate() {
         rotateSnapshot?.let { snap ->
-            vm.activeDrawHistory.push(snap)
-            vm.markDirtyAndScheduleSave()
+            val current = vm.currentProject?.getItem(itemId)
+            if (current != null && current != snap) {
+                vm.historyFor(itemId).push(snap)
+                vm.notifyHistoryChanged()
+                vm.markDirtyAndScheduleSave()
+            }
         }
         showRotatePanel = false
         rotateSnapshot = null
         rotateTargetIndices = emptySet()
     }
 
-    fun openRotateFor(indices: Set<Int>) {
+    fun commitActiveTransformPanels() {
         if (showResizePanel) applyResize()
         if (showRotatePanel) applyRotate()
+    }
+
+    val navNeighbors: Pair<String?, String?> = remember(itemId, vm.revision) {
+        when {
+            itemId in project.components -> {
+                val ids = project.components.keys.sorted()
+                val idx = ids.indexOf(itemId)
+                if (idx < 0 || ids.size < 2) null to null
+                else ids[(idx - 1 + ids.size) % ids.size] to ids[(idx + 1) % ids.size]
+            }
+            itemId in project.positionalAlternatives -> {
+                val ids = project.positionalAlternatives.values
+                    .sortedWith(
+                        compareBy(
+                            { it.positional?.target ?: Int.MAX_VALUE },
+                            { it.positional?.position.orEmpty() },
+                            { it.id }
+                        )
+                    )
+                    .map { it.id }
+                val idx = ids.indexOf(itemId)
+                if (idx < 0 || ids.size < 2) null to null
+                else ids[(idx - 1 + ids.size) % ids.size] to ids[(idx + 1) % ids.size]
+            }
+            itemId in project.contextualAlternatives -> {
+                val ids = project.contextualAlternatives.keys.sorted()
+                val idx = ids.indexOf(itemId)
+                if (idx < 0 || ids.size < 2) null to null
+                else ids[(idx - 1 + ids.size) % ids.size] to ids[(idx + 1) % ids.size]
+            }
+            itemId in project.ligatures -> {
+                val ids = project.ligatures.keys.sorted()
+                val idx = ids.indexOf(itemId)
+                if (idx < 0 || ids.size < 2) null to null
+                else ids[(idx - 1 + ids.size) % ids.size] to ids[(idx + 1) % ids.size]
+            }
+            else -> {
+                val cp = glyph.codePoint
+                val enabledRanges = project.settings.project.characterRanges
+                    .filter { it.enabled && it.end >= it.begin }
+                val containingRange = if (cp != null) enabledRanges.firstOrNull { it.contains(cp) } else null
+                if (cp != null && containingRange != null && (containingRange.end - containingRange.begin) > 1024) {
+                    val prevCp = if (cp > containingRange.begin) cp - 1 else containingRange.end
+                    val nextCp = if (cp < containingRange.end) cp + 1 else containingRange.begin
+                    canonicalGlyphId(prevCp) to canonicalGlyphId(nextCp)
+                } else {
+                    val ids = buildSet<String> {
+                        enabledRanges.forEach { r ->
+                            val count = (r.end - r.begin + 1).coerceAtMost(1024)
+                            for (c in r.begin until (r.begin + count)) {
+                                add(canonicalGlyphId(c))
+                            }
+                        }
+                        project.glyphs.values
+                            .sortedBy { it.codePoint ?: Int.MAX_VALUE }
+                            .forEach { add(it.id) }
+                        add(itemId)
+                    }.sortedBy { id ->
+                        project.glyphs[id]?.codePoint
+                            ?: parseCodePointToken(id.removePrefix("glyph-"))
+                            ?: Int.MAX_VALUE
+                    }
+                    val idx = ids.indexOf(itemId)
+                    if (idx < 0 || ids.size < 2) null to null
+                    else ids[(idx - 1 + ids.size) % ids.size] to ids[(idx + 1) % ids.size]
+                }
+            }
+        }
+    }
+
+    fun openSiblingGlyph(targetId: String) {
+        if (targetId == itemId) return
+        commitActiveTransformPanels()
+        vm.ensureGlyphExists(targetId)
+        if (vm.screenStack.size > 1 && vm.currentScreen is AppScreen.Draw) {
+            vm.navigateBack()
+        }
+        vm.navigateTo(AppScreen.Draw(targetId))
+    }
+
+    fun performContextAction() {
+        when (activeTool) {
+            DrawTool.PEN -> {
+                if (penPoints.size >= 2) {
+                    val newPath = PathData(name = "Path ${glyph.shapes.size + 1}", pathPoints = penPoints.toList())
+                    val newIdx = glyph.shapes.size
+                    vm.commitGlyphChange(itemId, glyph.copy(shapes = glyph.shapes + newPath))
+                    penPoints.clear()
+                    selectedShapeIdx = newIdx
+                    selectedShapeIndices = setOf(newIdx)
+                    activeTool = DrawTool.NODE
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+            }
+            DrawTool.NODE -> {
+                val targetIdx = selectedShapeIdx ?: glyph.shapes.indexOfLast { it is PathData && it.visible && !it.locked }
+                val path = glyph.shapes.getOrNull(targetIdx) as? PathData
+                if (path != null && path.visible && !path.locked && path.pathPoints.size >= 2) {
+                    val segIdx = if (selectedNode?.shapeIndex == targetIdx) selectedNode!!.pointIndex else 0
+                    val updated = BezierMath.insertPointOnSegment(path, segIdx, 0.5)
+                    if (updated != path) {
+                        val shapes = glyph.shapes.toMutableList()
+                        shapes[targetIdx] = updated
+                        vm.commitGlyphChange(itemId, glyph.copy(shapes = shapes))
+                    }
+                }
+            }
+            else -> showInspector = !showInspector
+        }
+    }
+
+    fun openRotateFor(indices: Set<Int>) {
+        commitActiveTransformPanels()
         val current = vm.currentProject?.getItem(itemId) ?: return
         val valid = indices.filter { idx ->
             val sh = current.shapes.getOrNull(idx)
-            sh is ComponentInstanceData || (sh is PathData && !sh.locked)
+            sh is ComponentInstanceData || (sh is PathData && sh.visible && !sh.locked)
         }.toSet()
         if (valid.isEmpty()) return
         rotateSnapshot = current
@@ -375,12 +526,33 @@ fun DrawStudioScreen(
         val isSingleComp = rotateTargetIndices.size == 1 && base.shapes.getOrNull(rotateTargetIndices.first()) is ComponentInstanceData
         rotateTargetIndices.forEach { idx ->
             when (val sh = base.shapes.getOrNull(idx)) {
-                is PathData -> if (!sh.locked) {
+                is PathData -> if (sh.visible && !sh.locked) {
                     shapes[idx] = ShapeOps.rotate(sh, nextSpec.angleDeg, cx, cy)
                 }
                 is ComponentInstanceData -> {
+                    val rawRot = if (isSingleComp) nextSpec.angleDeg else sh.rotation + nextSpec.angleDeg
+                    val wrapped = ((rawRot + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+                    val finalRot = if (kotlin.math.abs(rawRot - 180.0) < 1e-4) 180.0 else wrapped
+                    // Compensate translation so multi-shape / non-center pivot rotates the component about (cx, cy) too
+                    var newTx = sh.translateX
+                    var newTy = sh.translateY
+                    if (!isSingleComp || nextSpec.anchor != ScaleAnchor.CENTER) {
+                        val compBounds = BezierMath.pathsBounds(ShapeResolver.resolveComponentInstance(sh, projNow))
+                        if (compBounds != null) {
+                            val dDeg = if (isSingleComp) finalRot - sh.rotation else nextSpec.angleDeg
+                            val rad = Math.toRadians(-dDeg)
+                            val dx = compBounds.centerX - cx
+                            val dy = compBounds.centerY - cy
+                            val rotX = cx + dx * cos(rad) - dy * sin(rad)
+                            val rotY = cy + dx * sin(rad) + dy * cos(rad)
+                            newTx += rotX - compBounds.centerX
+                            newTy += rotY - compBounds.centerY
+                        }
+                    }
                     shapes[idx] = sh.copy(
-                        rotation = if (isSingleComp) nextSpec.angleDeg else sh.rotation + nextSpec.angleDeg
+                        rotation = finalRot,
+                        translateX = newTx,
+                        translateY = newTy
                     )
                 }
                 null -> Unit
@@ -390,12 +562,11 @@ fun DrawStudioScreen(
     }
 
     fun openResizeFor(indices: Set<Int>) {
-        if (showRotatePanel) applyRotate()
-        if (showResizePanel) applyResize()
+        commitActiveTransformPanels()
         val current = vm.currentProject?.getItem(itemId) ?: return
         val valid = indices.filter { idx ->
             val sh = current.shapes.getOrNull(idx)
-            sh is ComponentInstanceData || (sh is PathData && !sh.locked)
+            sh is ComponentInstanceData || (sh is PathData && sh.visible && !sh.locked)
         }.toSet()
         if (valid.isEmpty()) return
         resizeSnapshot = current
@@ -423,21 +594,25 @@ fun DrawStudioScreen(
         resizeSpec = nextSpec
         val base = resizeSnapshot ?: return
         val shapes = base.shapes.toMutableList()
+        val isSingleComp = resizeTargetIndices.size == 1 && base.shapes.getOrNull(resizeTargetIndices.first()) is ComponentInstanceData
+        val keptCompOrigIndices = resizeTargetIndices
+            .filter { base.shapes.getOrNull(it) is ComponentInstanceData }
+            .toSet()
         // Update linked components first while original indices are intact
-        resizeTargetIndices.forEach { idx ->
-            val sh = base.shapes.getOrNull(idx)
-            if (sh is ComponentInstanceData) {
-                shapes[idx] = sh.copy(
-                    scaleX = nextSpec.scaleX.coerceIn(0.1, 4.0),
-                    scaleY = nextSpec.scaleY.coerceIn(0.1, 4.0),
-                    scaleAnchor = nextSpec.anchor,
-                    keepStrokeWidth = nextSpec.keepStrokeWidth
-                )
-            }
+        keptCompOrigIndices.forEach { idx ->
+            val sh = base.shapes[idx] as ComponentInstanceData
+            val nextSx = if (isSingleComp) nextSpec.scaleX else sh.scaleX * nextSpec.scaleX
+            val nextSy = if (isSingleComp) nextSpec.scaleY else sh.scaleY * nextSpec.scaleY
+            shapes[idx] = sh.copy(
+                scaleX = nextSx.coerceIn(0.1, 4.0),
+                scaleY = nextSy.coerceIn(0.1, 4.0),
+                scaleAnchor = nextSpec.anchor,
+                keepStrokeWidth = if (isSingleComp) nextSpec.keepStrokeWidth else (sh.keepStrokeWidth || nextSpec.keepStrokeWidth)
+            )
         }
         val pathIndices = resizeTargetIndices.filter { idx ->
             val sh = base.shapes.getOrNull(idx)
-            sh is PathData && !sh.locked
+            sh is PathData && sh.visible && !sh.locked
         }.sorted()
         if (pathIndices.isNotEmpty()) {
             val origPaths = pathIndices.map { base.shapes[it] as PathData }
@@ -453,16 +628,18 @@ fun DrawStudioScreen(
                     shapes[sIdx] = scaledPaths[k]
                 }
             } else {
-                val keptCompObjs = resizeTargetIndices
-                    .filter { base.shapes.getOrNull(it) is ComponentInstanceData }
-                    .map { shapes[it] }
-                    .toSet()
+                // Track kept component slots by original index (never value equality!)
+                val tagged = shapes.mapIndexed { i, sh -> i to sh }.toMutableList()
                 val insertAt = pathIndices.first()
-                pathIndices.asReversed().forEach { shapes.removeAt(it) }
-                shapes.addAll(insertAt, scaledPaths)
+                pathIndices.asReversed().forEach { tagged.removeAt(it) }
+                val newEntries = scaledPaths.map { -1 to it }
+                tagged.addAll(insertAt, newEntries)
+                shapes.clear()
                 val nextSelected = mutableSetOf<Int>()
-                for (k in scaledPaths.indices) nextSelected.add(insertAt + k)
-                shapes.forEachIndexed { i, sh -> if (sh in keptCompObjs) nextSelected.add(i) }
+                tagged.forEachIndexed { newIdx, (origIdx, sh) ->
+                    shapes.add(sh)
+                    if (origIdx == -1 || origIdx in keptCompOrigIndices) nextSelected.add(newIdx)
+                }
                 selectedShapeIndices = nextSelected
                 selectedShapeIdx = nextSelected.maxOrNull()
             }
@@ -481,11 +658,8 @@ fun DrawStudioScreen(
     val curNibPressure by rememberUpdatedState(vm.nibUsePressure)
     val curFontUpm by rememberUpdatedState(font.upm)
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(boardBg)
-    ) {
+    val draftingCanvas: @Composable () -> Unit = {
+        Box(modifier = Modifier.fillMaxSize()) {
         // -------------------------------------------------------------------
         // Full-screen Hardware-Accelerated Compose Drafting Canvas
         // -------------------------------------------------------------------
@@ -493,8 +667,13 @@ fun DrawStudioScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .onSizeChanged { sz ->
+                    val prev = canvasSize
                     canvasSize = sz
-                    if (!didAutoFit) fitView(sz)
+                    if (!didAutoFit) {
+                        fitView(sz)
+                    } else if (isLandscape && prev.width > 0 && sz.width > 0 && prev.width != sz.width) {
+                        panX += (sz.width - prev.width) * 0.5f
+                    }
                 }
                 .pointerInput(itemId) {
                     fun curScreenToFont(pt: Offset): Vec2 = Vec2(
@@ -662,6 +841,17 @@ fun DrawStudioScreen(
                             if (pressed.isEmpty()) break
 
                             if (pressed.size >= 2) {
+                                if (!multiTouch) {
+                                    // Clean up any partial single-finger drag or brush ribbon on pinch transition
+                                    if (dragSnapshot != null && moved && (hitNode != null || draggingShape)) {
+                                        vm.historyFor(itemId).push(dragSnapshot)
+                                        vm.notifyHistoryChanged()
+                                        vm.markDirtyAndScheduleSave()
+                                        dragSnapshot = null
+                                    }
+                                    brushSamples.clear()
+                                    brushHalfWidths.clear()
+                                }
                                 multiTouch = true
                                 inMarquee = false
                                 marqueeActive = false
@@ -685,7 +875,7 @@ fun DrawStudioScreen(
                             if (multiTouch) continue
                             val ch = pressed.first()
                             val pos = ch.position
-                            if ((pos - lastPos).getDistance() > 2f) moved = true
+                            if ((pos - down.position).getDistance() > touchSlopPx) moved = true
                             val fPos = curScreenToFont(pos)
 
                             if (inMarquee) {
@@ -848,11 +1038,13 @@ fun DrawStudioScreen(
                         if (!earlyRelease && !multiTouch && !inMarquee && !prePan) {
                             when {
                                 toolNow == DrawTool.NODE && hitNode != null && moved && dragSnapshot != null -> {
-                                    vm.activeDrawHistory.push(dragSnapshot)
+                                    vm.historyFor(itemId).push(dragSnapshot)
+                                    vm.notifyHistoryChanged()
                                     vm.markDirtyAndScheduleSave()
                                 }
                                 toolNow == DrawTool.SELECT && draggingShape && moved && dragSnapshot != null -> {
-                                    vm.activeDrawHistory.push(dragSnapshot)
+                                    vm.historyFor(itemId).push(dragSnapshot)
+                                    vm.notifyHistoryChanged()
                                     vm.markDirtyAndScheduleSave()
                                 }
                                 toolNow == DrawTool.NODE && hitNode == null && !moved -> {
@@ -1047,23 +1239,31 @@ fun DrawStudioScreen(
                     if (isSelShape || activeTool == DrawTool.NODE) {
                         val outline = GlyphPathCache.buildSinglePath(shape)
                         val windDir = ShapeOps.pathWindingDirection(shape)
-                        val dirTint = if (windDir < 0) compAccent else accentColor
+                        // High-contrast, colorblind-safe direction colors tuned directly to board polarity:
+                        // CCW (+1, outer in font space) = blue/sky; CW (-1, hole in font space) = vivid orange.
+                        val dirTint = if (windDir < 0) {
+                            if (isDarkBoard) Color(0xFFFB923C) else Color(0xFFEA580C)
+                        } else {
+                            if (isDarkBoard) Color(0xFF38BDF8) else Color(0xFF1D4ED8)
+                        }
                         withTransform({
                             translate(panX, panY)
                             scale(zoom, -zoom, Offset.Zero)
                         }) {
                             drawPath(
                                 outline,
-                                color = if (isSelShape) dirTint else accentColor.copy(alpha = 0.35f),
-                                style = Stroke(width = if (isSelShape) 2.6f / zoom else 1.25f / zoom)
+                                color = if (isSelShape) dirTint else dirTint.copy(alpha = 0.45f),
+                                style = Stroke(width = if (isSelShape) 2.6f / zoom else 1.35f / zoom)
                             )
                         }
-                        // Path direction chevrons & start-node marker on selected contours (or in Node tool)
+                        // Path direction filled arrowheads & start-node ring (dp-scaled + boardBg halo for legibility)
                         val pts = shape.pathPoints
                         if (pts.size >= 2) {
-                            val sp0 = fontToScreen(Vec2(pts[0].p.coord.x, pts[0].p.coord.y))
-                            drawCircle(dirTint.copy(alpha = 0.25f), radius = 14f, center = sp0)
-                            drawCircle(dirTint, radius = 10.5f, center = sp0, style = Stroke(2.0f))
+                            val arrowLen = 10.5f * densityPx
+                            val arrowHalfW = 5.0f * densityPx
+                            val haloW = 3.0f * densityPx
+                            val minSegPx = (22f * densityPx).toDouble()
+                            val candidates = mutableListOf<Triple<Double, Vec2, Vec2>>()
                             for (i in pts.indices) {
                                 val a = pts[i]
                                 val b = pts[(i + 1) % pts.size]
@@ -1071,7 +1271,7 @@ fun DrawStudioScreen(
                                 val p3 = Vec2(b.p.coord.x, b.p.coord.y)
                                 val sa = fontToScreen(p0)
                                 val sb = fontToScreen(p3)
-                                if (hypot((sb.x - sa.x).toDouble(), (sb.y - sa.y).toDouble()) < 34.0) continue
+                                val chordPx = hypot((sb.x - sa.x).toDouble(), (sb.y - sa.y).toDouble())
                                 val midPt: Vec2
                                 val tan: Vec2
                                 if (!a.h2.use && !b.h1.use) {
@@ -1081,25 +1281,48 @@ fun DrawStudioScreen(
                                     val p1 = Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord))
                                     val p2 = Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord))
                                     midPt = BezierMath.evalCubic(p0, p1, p2, p3, 0.5)
-                                    // Exact cubic derivative at t = 0.5
                                     tan = Vec2(
                                         0.75 * (p1.x - p0.x) + 1.5 * (p2.x - p1.x) + 0.75 * (p3.x - p2.x),
                                         0.75 * (p1.y - p0.y) + 1.5 * (p2.y - p1.y) + 0.75 * (p3.y - p2.y)
                                     )
                                 }
+                                if (hypot(tan.x, tan.y) >= 1e-4) {
+                                    candidates.add(Triple(chordPx, midPt, tan))
+                                }
+                            }
+                            val toDraw = candidates.filter { it.first >= minSegPx }.ifEmpty {
+                                listOfNotNull(candidates.maxByOrNull { it.first })
+                            }
+                            for ((_, midPt, tan) in toDraw) {
                                 val tLen = hypot(tan.x, tan.y)
                                 if (tLen < 1e-4) continue
                                 val ux = (tan.x / tLen).toFloat()
                                 val uy = (-tan.y / tLen).toFloat() // screen Y inverted
                                 val nx = -uy
                                 val ny = ux
-                                val tip = fontToScreen(midPt) + Offset(ux * 5f, uy * 5f)
-                                val base = tip - Offset(ux * 10f, uy * 10f)
-                                val leftWing = base + Offset(nx * 6f, ny * 6f)
-                                val rightWing = base - Offset(nx * 6f, ny * 6f)
-                                drawLine(dirTint, leftWing, tip, strokeWidth = 2.4f, cap = StrokeCap.Round)
-                                drawLine(dirTint, rightWing, tip, strokeWidth = 2.4f, cap = StrokeCap.Round)
+                                val center = fontToScreen(midPt)
+                                val tip = center + Offset(ux * (arrowLen * 0.55f), uy * (arrowLen * 0.55f))
+                                val base = tip - Offset(ux * arrowLen, uy * arrowLen)
+                                val notch = tip - Offset(ux * (arrowLen * 0.78f), uy * (arrowLen * 0.78f))
+                                val leftWing = base + Offset(nx * arrowHalfW, ny * arrowHalfW)
+                                val rightWing = base - Offset(nx * arrowHalfW, ny * arrowHalfW)
+                                val arrowPath = Path().apply {
+                                    moveTo(tip.x, tip.y)
+                                    lineTo(leftWing.x, leftWing.y)
+                                    lineTo(notch.x, notch.y)
+                                    lineTo(rightWing.x, rightWing.y)
+                                    close()
+                                }
+                                drawPath(
+                                    arrowPath,
+                                    color = boardBg,
+                                    style = Stroke(width = haloW, join = StrokeJoin.Round, cap = StrokeCap.Round)
+                                )
+                                drawPath(arrowPath, color = dirTint)
                             }
+                            val sp0 = fontToScreen(Vec2(pts[0].p.coord.x, pts[0].p.coord.y))
+                            drawCircle(boardBg, radius = 8.5f * densityPx, center = sp0, style = Stroke(3.6f * densityPx))
+                            drawCircle(dirTint, radius = 8.5f * densityPx, center = sp0, style = Stroke(2.0f * densityPx))
                         }
                     }
                     if (activeTool == DrawTool.NODE && !shape.locked) {
@@ -1161,7 +1384,7 @@ fun DrawStudioScreen(
             }
 
             // Live slanted calligraphic Nib ribbon preview
-            if (brushSamples.size >= 2) {
+            if (activeTool == DrawTool.BRUSH && brushSamples.size >= 2) {
                 val rad = Math.toRadians(vm.nibAngleDeg.toDouble())
                 val nx = cos(rad)
                 val ny = sin(rad)
@@ -1233,8 +1456,12 @@ fun DrawStudioScreen(
         val loupePos = dragLoupeScreenPos
         val loupeFont = dragLoupeFontPos
         if (loupePos != null && loupeFont != null) {
-            val lLeft = (loupePos.x - 110f).roundToInt().coerceIn(16, (canvasSize.width - 236).coerceAtLeast(16))
-            val lTop = (loupePos.y - 290f).roundToInt().coerceAtLeast(120)
+            val loupeSizePx = (88f * densityPx).roundToInt()
+            val padPx = (8f * densityPx).roundToInt()
+            val lLeft = (loupePos.x - loupeSizePx * 0.5f).roundToInt()
+                .coerceIn(padPx, (canvasSize.width - loupeSizePx - padPx).coerceAtLeast(padPx))
+            val lTop = (loupePos.y - loupeSizePx - 44f * densityPx).roundToInt()
+                .coerceAtLeast(((if (isLandscape) 8f else 68f) * densityPx).roundToInt())
             Column(
                 modifier = Modifier.offset { IntOffset(lLeft, lTop) },
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1277,243 +1504,171 @@ fun DrawStudioScreen(
                 }
             }
         }
+        }
+    }
 
-        // -------------------------------------------------------------------
-        // Minimal Icon-First Top Floating Bar
-        // -------------------------------------------------------------------
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .safeDrawingPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
-                tonalElevation = 3.dp,
-                shadowElevation = 4.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = { vm.navigateBack() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(50))
-                            .clickable { showFilmstrip = !showFilmstrip }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        GlyphThumbnail(
-                            glyph = glyph,
-                            revision = vm.revision,
-                            pathCache = vm.pathCache,
-                            upm = font.upm,
-                            ascent = font.ascent,
-                            descent = font.descent,
-                            project = project,
-                            modifier = Modifier.size(26.dp)
-                        )
-                        Text(
-                            text = glyph.hexLabel,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    IconButton(
-                        onClick = { vm.undoActiveGlyph(itemId) },
-                        enabled = vm.activeDrawHistory.canUndo
-                    ) {
-                        Icon(StudioIcons.Undo, contentDescription = "Undo")
-                    }
-                    IconButton(
-                        onClick = { vm.redoActiveGlyph(itemId) },
-                        enabled = vm.activeDrawHistory.canRedo
-                    ) {
-                        Icon(StudioIcons.Redo, contentDescription = "Redo")
-                    }
-                    if (baseCodePoint != null && baseCodePoint > 0 && (hasPosVariants || isRtlOrAbjad)) {
-                        IconButton(onClick = { showFormsToggle = !showFormsToggle }) {
-                            Icon(
-                                StudioIcons.Forms,
-                                contentDescription = "Positional forms",
-                                tint = if (showFormsStrip) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    IconButton(onClick = { showInspector = true }) {
-                        Icon(StudioIcons.Tune, contentDescription = "Guides & layers")
-                    }
-                    Box {
-                        IconButton(onClick = { showMoreMenu = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "More")
-                        }
-                        DropdownMenu(expanded = showMoreMenu, onDismissRequest = { showMoreMenu = false }) {
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(StudioIcons.Component, contentDescription = null) },
-                                text = { Text("Insert / Link glyph") },
-                                onClick = {
-                                    showMoreMenu = false
-                                    showInsertSheet = true
-                                }
-                            )
-                            if (vm.shapeClipboard.isNotEmpty()) {
-                                DropdownMenuItem(
-                                    leadingIcon = { Icon(StudioIcons.Paste, contentDescription = null) },
-                                    text = { Text("Paste") },
-                                    onClick = {
-                                        showMoreMenu = false
-                                        val range = vm.pasteClipboardInto(itemId)
-                                        if (range != null) {
-                                            activeTool = DrawTool.SELECT
-                                            selectedShapeIndices = range.toSet()
-                                            selectedShapeIdx = range.last
-                                        }
-                                    }
-                                )
-                            }
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(StudioIcons.DarkBoard, contentDescription = null) },
-                                text = { Text("Canvas: Auto") },
-                                onClick = {
-                                    showMoreMenu = false
-                                    vm.updateProject { it.copy(neography = it.neography.copy(canvasTheme = "auto")) }
-                                }
-                            )
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(StudioIcons.DarkBoard, contentDescription = null) },
-                                text = { Text(if (isDarkBoard) "Canvas: Light" else "Canvas: Dark") },
-                                onClick = {
-                                    showMoreMenu = false
-                                    vm.updateProject {
-                                        it.copy(neography = it.neography.copy(canvasTheme = if (isDarkBoard) "light" else "dark"))
-                                    }
-                                }
-                            )
-                            if (baseCodePoint != null && baseCodePoint > 0) {
-                                DropdownMenuItem(
-                                    leadingIcon = { Icon(StudioIcons.Forms, contentDescription = null) },
-                                    text = { Text(if (showFormsStrip) "Hide forms" else "Forms") },
-                                    onClick = {
-                                        showMoreMenu = false
-                                        showFormsToggle = !showFormsToggle
-                                    }
-                                )
-                            }
-                        }
-                    }
+    val moreMenuDropdown: @Composable () -> Unit = {
+        DropdownMenu(expanded = showMoreMenu, onDismissRequest = { showMoreMenu = false }) {
+            DropdownMenuItem(
+                leadingIcon = { Icon(StudioIcons.Component, contentDescription = null) },
+                text = { Text("Insert / Link glyph") },
+                onClick = {
+                    showMoreMenu = false
+                    showInsertSheet = true
                 }
-            }
-
-            // Collapsible Glyph Filmstrip (all project glyphs — no 48-glyph cap!)
-            AnimatedVisibility(visible = showFilmstrip, enter = fadeIn(), exit = fadeOut()) {
-                val neighborIds = remember(vm.revision) {
-                    project.glyphs.values
-                        .sortedBy { it.codePoint ?: Int.MAX_VALUE }
-                        .map { it.id }
-                }
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
-                    tonalElevation = 4.dp
-                ) {
-                    LazyRow(
-                        contentPadding = PaddingValues(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(neighborIds, key = { it }) { id ->
-                            val g = project.glyphs[id] ?: return@items
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (id == itemId) MaterialTheme.colorScheme.primaryContainer
-                                else MaterialTheme.colorScheme.surfaceContainerLowest,
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        showFilmstrip = false
-                                        vm.navigateTo(AppScreen.Draw(id))
-                                    }
-                            ) {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(4.dp)) {
-                                    if (g.shapes.isNotEmpty()) {
-                                        GlyphThumbnail(
-                                            glyph = g,
-                                            revision = vm.revision,
-                                            pathCache = vm.pathCache,
-                                            upm = font.upm,
-                                            ascent = font.ascent,
-                                            descent = font.descent,
-                                            project = project,
-                                            modifier = Modifier.size(34.dp)
-                                        )
-                                    } else {
-                                        Text(
-                                            text = g.displayChar.ifEmpty { "◇" },
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                                        )
-                                    }
-                                }
-                            }
+            )
+            if (vm.shapeClipboard.isNotEmpty()) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(StudioIcons.Paste, contentDescription = null) },
+                    text = { Text("Paste") },
+                    onClick = {
+                        showMoreMenu = false
+                        commitActiveTransformPanels()
+                        val range = vm.pasteClipboardInto(itemId)
+                        if (range != null) {
+                            activeTool = DrawTool.SELECT
+                            selectedShapeIndices = range.toSet()
+                            selectedShapeIdx = range.last
                         }
                     }
-                }
-            }
-
-            // Positional Form Switcher (only shown when relevant or toggled)
-            AnimatedVisibility(visible = showFormsStrip, enter = fadeIn(), exit = fadeOut()) {
-                val bcp = baseCodePoint ?: return@AnimatedVisibility
-                val options = listOf("Base", "Isol", "Init", "Medi", "Fina")
-                val curIdx = when (posTag) {
-                    "isol" -> 1
-                    "init" -> 2
-                    "medi" -> 3
-                    "fina" -> 4
-                    else -> 0
-                }
-                StudioSegmentedGroup(
-                    options = options,
-                    selectedIndex = curIdx,
-                    onSelect = { idx ->
-                        when (idx) {
-                            0 -> {
-                                val gId = canonicalGlyphId(bcp)
-                                vm.ensureGlyphExists(gId)
-                                vm.navigateTo(AppScreen.Draw(gId))
-                            }
-                            1 -> vm.openOrCreatePositionalForm(bcp, "isolated")
-                            2 -> vm.openOrCreatePositionalForm(bcp, "initial")
-                            3 -> vm.openOrCreatePositionalForm(bcp, "medial")
-                            4 -> vm.openOrCreatePositionalForm(bcp, "final")
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
                 )
+            }
+            DropdownMenuItem(
+                leadingIcon = { Icon(StudioIcons.DarkBoard, contentDescription = null) },
+                text = { Text("Canvas: Auto") },
+                onClick = {
+                    showMoreMenu = false
+                    vm.updateProject { it.copy(neography = it.neography.copy(canvasTheme = "auto")) }
+                }
+            )
+            DropdownMenuItem(
+                leadingIcon = { Icon(StudioIcons.DarkBoard, contentDescription = null) },
+                text = { Text(if (isDarkBoard) "Canvas: Light" else "Canvas: Dark") },
+                onClick = {
+                    showMoreMenu = false
+                    vm.updateProject {
+                        it.copy(neography = it.neography.copy(canvasTheme = if (isDarkBoard) "light" else "dark"))
+                    }
+                }
+            )
+            if (baseCodePoint != null && baseCodePoint > 0) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(StudioIcons.Forms, contentDescription = null) },
+                    text = { Text(if (showFormsStrip) "Hide forms" else "Forms") },
+                    onClick = {
+                        showMoreMenu = false
+                        showFormsToggle = !showFormsToggle
+                    }
+                )
+            }
+            DropdownMenuItem(
+                leadingIcon = { Icon(StudioIcons.Help, contentDescription = null) },
+                text = { Text("Guide") },
+                onClick = {
+                    showMoreMenu = false
+                    vm.openTutorial(1)
+                }
+            )
+        }
+    }
+
+    val topDrawerOverlays: @Composable () -> Unit = {
+        TutorialTipBanner(
+            text = TutorialTips.DRAW,
+            visible = vm.isTipVisible("draw"),
+            onDismiss = { vm.dismissTip("draw") },
+            onOpenGuide = { vm.openTutorial(1) }
+        )
+
+        // Collapsible Glyph Filmstrip (all project glyphs — no 48-glyph cap!)
+        AnimatedVisibility(visible = showFilmstrip, enter = fadeIn(), exit = fadeOut()) {
+            val neighborIds = remember(vm.revision) {
+                project.glyphs.values
+                    .sortedBy { it.codePoint ?: Int.MAX_VALUE }
+                    .map { it.id }
+            }
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                tonalElevation = 4.dp
+            ) {
+                LazyRow(
+                    contentPadding = PaddingValues(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(neighborIds, key = { it }) { id ->
+                        val g = project.glyphs[id] ?: return@items
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (id == itemId) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier
+                                .size(if (isCompactLandscape) 42.dp else 50.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    showFilmstrip = false
+                                    if (id != itemId) openSiblingGlyph(id)
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(4.dp)) {
+                                if (g.shapes.isNotEmpty()) {
+                                    GlyphThumbnail(
+                                        glyph = g,
+                                        revision = vm.revision,
+                                        pathCache = vm.pathCache,
+                                        upm = font.upm,
+                                        ascent = font.ascent,
+                                        descent = font.descent,
+                                        project = project,
+                                        modifier = Modifier.size(if (isCompactLandscape) 28.dp else 34.dp)
+                                    )
+                                } else {
+                                    Text(
+                                        text = g.displayChar.ifEmpty { "◇" },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // -------------------------------------------------------------------
-        // Icon-Only Contextual Selection Pill + Icon-Only Floating Tool Dock
-        // -------------------------------------------------------------------
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .safeDrawingPadding()
-                .padding(horizontal = 10.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        // Positional Form Switcher (only shown when relevant or toggled)
+        AnimatedVisibility(visible = showFormsStrip, enter = fadeIn(), exit = fadeOut()) {
+            val bcp = baseCodePoint ?: return@AnimatedVisibility
+            val options = listOf("Base", "Isol", "Init", "Medi", "Fina")
+            val curIdx = when (posTag) {
+                "isol" -> 1
+                "init" -> 2
+                "medi" -> 3
+                "fina" -> 4
+                else -> 0
+            }
+            StudioSegmentedGroup(
+                options = options,
+                selectedIndex = curIdx,
+                onSelect = { idx ->
+                    commitActiveTransformPanels()
+                    when (idx) {
+                        0 -> {
+                            val gId = canonicalGlyphId(bcp)
+                            if (gId != itemId) openSiblingGlyph(gId)
+                        }
+                        1 -> vm.openOrCreatePositionalForm(bcp, "isolated")
+                        2 -> vm.openOrCreatePositionalForm(bcp, "initial")
+                        3 -> vm.openOrCreatePositionalForm(bcp, "medial")
+                        4 -> vm.openOrCreatePositionalForm(bcp, "final")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+
+    val contextualBottomOverlays: @Composable () -> Unit = {
             // Contextual Node Actions + Precision Readout/Nudge Pad
             val selNode = selectedNode
             val validMultiNodes = selectedNodes.filter { (sIdx, pIdx) ->
@@ -1802,8 +1957,12 @@ fun DrawStudioScreen(
                     )
                 }
                 if (activeIndices.isNotEmpty()) {
-                    AnimatedVisibility(visible = showResizePanel, enter = fadeIn(), exit = fadeOut()) {
-                        val hasLinked = resizeTargetIndices.any { glyph.shapes.getOrNull(it) is ComponentInstanceData }
+                    AnimatedVisibility(
+                        visible = showResizePanel,
+                        enter = slideInVertically { it / 2 } + fadeIn(),
+                        exit = slideOutVertically { it / 2 } + fadeOut()
+                    ) {
+                        val hasLinked = resizeTargetIndices.any { resizeSnapshot?.shapes?.getOrNull(it) is ComponentInstanceData }
                         ResizePanel(
                             title = if (hasLinked && resizeTargetIndices.size == 1) "Resize component" else "Resize",
                             isLinkedComponent = hasLinked,
@@ -1814,8 +1973,12 @@ fun DrawStudioScreen(
                             onApply = { applyResize() }
                         )
                     }
-                    AnimatedVisibility(visible = showRotatePanel, enter = fadeIn(), exit = fadeOut()) {
-                        val hasLinked = rotateTargetIndices.any { glyph.shapes.getOrNull(it) is ComponentInstanceData }
+                    AnimatedVisibility(
+                        visible = showRotatePanel,
+                        enter = slideInVertically { it / 2 } + fadeIn(),
+                        exit = slideOutVertically { it / 2 } + fadeOut()
+                    ) {
+                        val hasLinked = rotateTargetIndices.any { rotateSnapshot?.shapes?.getOrNull(it) is ComponentInstanceData }
                         RotatePanel(
                             title = if (hasLinked && rotateTargetIndices.size == 1) "Rotate component" else "Rotate",
                             isLinkedComponent = hasLinked,
@@ -1826,7 +1989,11 @@ fun DrawStudioScreen(
                             onApply = { applyRotate() }
                         )
                     }
-                    AnimatedVisibility(visible = showCoordPad && !showResizePanel && !showRotatePanel, enter = fadeIn(), exit = fadeOut()) {
+                    AnimatedVisibility(
+                        visible = showCoordPad && !showResizePanel && !showRotatePanel,
+                        enter = slideInVertically { it / 2 } + fadeIn(),
+                        exit = slideOutVertically { it / 2 } + fadeOut()
+                    ) {
                         fun shiftShapes(dx: Double, dy: Double) {
                             val shapes = glyph.shapes.toMutableList()
                             activeIndices.forEach { i ->
@@ -1883,8 +2050,12 @@ fun DrawStudioScreen(
                                 item {
                                     IconButton(
                                         onClick = {
-                                            selectedShapeIndices = glyph.shapes.indices.toSet()
-                                            selectedShapeIdx = glyph.shapes.lastIndex
+                                            val selectable = glyph.shapes.indices.filter { i ->
+                                                val sh = glyph.shapes[i]
+                                                sh is ComponentInstanceData || (sh is PathData && sh.visible && !sh.locked)
+                                            }.toSet()
+                                            selectedShapeIndices = selectable
+                                            selectedShapeIdx = selectable.maxOrNull()
                                         },
                                         modifier = Modifier.size(38.dp)
                                     ) {
@@ -1965,7 +2136,7 @@ fun DrawStudioScreen(
                                         val shapes = latest.shapes.toMutableList()
                                         activeIndices.forEach { i ->
                                             when (val sh = shapes.getOrNull(i)) {
-                                                is PathData -> shapes[i] = ShapeOps.flipHorizontal(sh)
+                                                is PathData -> if (sh.visible && !sh.locked) shapes[i] = ShapeOps.flipHorizontal(sh)
                                                 is ComponentInstanceData -> shapes[i] = sh.copy(isFlippedEW = !sh.isFlippedEW)
                                                 null -> Unit
                                             }
@@ -1984,7 +2155,7 @@ fun DrawStudioScreen(
                                         val shapes = latest.shapes.toMutableList()
                                         activeIndices.forEach { i ->
                                             when (val sh = shapes.getOrNull(i)) {
-                                                is PathData -> shapes[i] = ShapeOps.flipVertical(sh)
+                                                is PathData -> if (sh.visible && !sh.locked) shapes[i] = ShapeOps.flipVertical(sh)
                                                 is ComponentInstanceData -> shapes[i] = sh.copy(isFlippedNS = !sh.isFlippedNS)
                                                 null -> Unit
                                             }
@@ -2128,17 +2299,20 @@ fun DrawStudioScreen(
                             item {
                                 IconButton(
                                     onClick = {
-                                        val next = glyph.shapes.filterIndexed { i, _ -> i !in activeIndices }
+                                        commitActiveTransformPanels()
+                                        val latest = vm.currentProject?.getItem(itemId) ?: glyph
+                                        val toDelete = activeIndices.filter { i ->
+                                            val sh = latest.shapes.getOrNull(i)
+                                            sh is ComponentInstanceData || (sh is PathData && !sh.locked)
+                                        }.toSet()
+                                        if (toDelete.isEmpty()) return@IconButton
+                                        val next = latest.shapes.filterIndexed { i, _ -> i !in toDelete }
                                         selectedShapeIdx = null
                                         selectedShapeIndices = emptySet()
+                                        selectedNode = null
+                                        selectedNodes = emptySet()
                                         showCoordPad = false
-                                        showResizePanel = false
-                                        resizeSnapshot = null
-                                        resizeTargetIndices = emptySet()
-                                        showRotatePanel = false
-                                        rotateSnapshot = null
-                                        rotateTargetIndices = emptySet()
-                                        vm.commitGlyphChange(itemId, glyph.copy(shapes = next))
+                                        vm.commitGlyphChange(itemId, latest.copy(shapes = next))
                                     },
                                     modifier = Modifier.size(38.dp)
                                 ) { Icon(Icons.Default.Delete, contentDescription = "Delete selected", modifier = Modifier.size(21.dp)) }
@@ -2257,21 +2431,438 @@ fun DrawStudioScreen(
                     )
                 }
             }
+    }
 
-            // Icon-Only Expressive Floating Tool Dock + Paired Action FAB (Portrait bottom / Landscape left rail)
-            if (!isLandscape) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(boardBg)
+    ) {
+        if (isLandscape) {
+            val topBarHeight = if (isCompactLandscape) 42.dp else 48.dp
+            val topIconBtnSize = if (isCompactLandscape) 34.dp else 40.dp
+            val topIconSize = if (isCompactLandscape) 19.dp else 21.dp
+            val railBtnSize = if (isCompactLandscape) 34.dp else 38.dp
+            val railIconSize = if (isCompactLandscape) 18.dp else 21.dp
+            val railFabSize = if (isCompactLandscape) 40.dp else 46.dp
+            val (prevGlyphId, nextGlyphId) = navNeighbors
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+            ) {
+                // Thin Landscape Studio Top Utility Strip
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+                    tonalElevation = 3.dp,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(topBarHeight)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(
+                            onClick = { commitActiveTransformPanels(); vm.navigateBack() },
+                            modifier = Modifier.size(topIconBtnSize)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                modifier = Modifier.size(topIconSize)
+                            )
+                        }
+                        IconButton(
+                            onClick = { prevGlyphId?.let(::openSiblingGlyph) },
+                            enabled = prevGlyphId != null,
+                            modifier = Modifier.size(if (isCompactLandscape) 30.dp else 34.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                contentDescription = "Previous glyph",
+                                modifier = Modifier.size(topIconSize)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.7f))
+                                .clickable { showFilmstrip = !showFilmstrip }
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            GlyphThumbnail(
+                                glyph = glyph,
+                                revision = vm.revision,
+                                pathCache = vm.pathCache,
+                                upm = font.upm,
+                                ascent = font.ascent,
+                                descent = font.descent,
+                                project = project,
+                                modifier = Modifier.size(if (isCompactLandscape) 20.dp else 24.dp)
+                            )
+                            Text(
+                                text = glyph.hexLabel,
+                                style = if (isCompactLandscape) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = { nextGlyphId?.let(::openSiblingGlyph) },
+                            enabled = nextGlyphId != null,
+                            modifier = Modifier.size(if (isCompactLandscape) 30.dp else 34.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = "Next glyph",
+                                modifier = Modifier.size(topIconSize)
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(
+                            onClick = { commitActiveTransformPanels(); vm.undoActiveGlyph(itemId) },
+                            enabled = canUndo,
+                            modifier = Modifier.size(topIconBtnSize)
+                        ) {
+                            Icon(StudioIcons.Undo, contentDescription = "Undo", modifier = Modifier.size(topIconSize))
+                        }
+                        IconButton(
+                            onClick = { commitActiveTransformPanels(); vm.redoActiveGlyph(itemId) },
+                            enabled = canRedo,
+                            modifier = Modifier.size(topIconBtnSize)
+                        ) {
+                            Icon(StudioIcons.Redo, contentDescription = "Redo", modifier = Modifier.size(topIconSize))
+                        }
+                        if (baseCodePoint != null && baseCodePoint > 0 && (hasPosVariants || isRtlOrJoining)) {
+                            IconButton(
+                                onClick = { showFormsToggle = !showFormsToggle },
+                                modifier = Modifier.size(topIconBtnSize)
+                            ) {
+                                Icon(
+                                    StudioIcons.Forms,
+                                    contentDescription = "Positional forms",
+                                    tint = if (showFormsStrip) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(topIconSize)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (showInspector) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            modifier = Modifier
+                                .size(topIconBtnSize)
+                                .clip(CircleShape)
+                                .clickable { showInspector = !showInspector }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    StudioIcons.Tune,
+                                    contentDescription = "Metrics, layers & guides",
+                                    tint = if (showInspector) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(topIconSize)
+                                )
+                            }
+                        }
+                        Box {
+                            IconButton(
+                                onClick = { showMoreMenu = true },
+                                modifier = Modifier.size(topIconBtnSize)
+                            ) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More", modifier = Modifier.size(topIconSize))
+                            }
+                            moreMenuDropdown()
+                        }
+                    }
+                }
+
+                // 3-Pane Landscape Studio Body: [Left Rail] | [Central Canvas + Overlays] | [Right Docked Inspector]
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    // Slim Scrollable Left Tool Rail (zero clipping on 360dp-tall phones)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .widthIn(min = layoutInfo.railWidthDp.dp)
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.94f))
+                            .padding(
+                                horizontal = if (isCompactLandscape) 2.dp else 4.dp,
+                                vertical = if (isCompactLandscape) 4.dp else 8.dp
+                            ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(vertical = 2.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                StudioVerticalFloatingDock(expanded = true, vibrant = false) {
+                                    DrawTool.entries.forEach { tool ->
+                                        val active = tool == activeTool
+                                        Surface(
+                                            shape = if (active) CircleShape else RoundedCornerShape(12.dp),
+                                            color = if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                            modifier = Modifier
+                                                .size(railBtnSize)
+                                                .clip(if (active) CircleShape else RoundedCornerShape(12.dp))
+                                                .clickable {
+                                                    if (showResizePanel && tool != DrawTool.SELECT) applyResize()
+                                                    if (showRotatePanel && tool != DrawTool.SELECT) applyRotate()
+                                                    activeTool = tool
+                                                    toolHintText = tool.label
+                                                }
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = tool.icon,
+                                                    contentDescription = tool.label,
+                                                    tint = if (active) MaterialTheme.colorScheme.onPrimary
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(railIconSize)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(if (isCompactLandscape) 4.dp else 6.dp))
+                        FloatingActionButton(
+                            onClick = ::performContextAction,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(railFabSize)
+                        ) {
+                            Icon(
+                                imageVector = when (activeTool) {
+                                    DrawTool.PEN -> Icons.Default.Check
+                                    DrawTool.NODE -> Icons.Default.Add
+                                    else -> StudioIcons.Tune
+                                },
+                                contentDescription = when (activeTool) {
+                                    DrawTool.PEN -> "Finish path"
+                                    DrawTool.NODE -> "Add node"
+                                    else -> "Inspector"
+                                },
+                                modifier = Modifier.size(railIconSize)
+                            )
+                        }
+                    }
+
+                    // Central Unobstructed Canvas Pane (all floating overlays constrained strictly inside here!)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clipToBounds()
+                    ) {
+                        draftingCanvas()
+
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .widthIn(max = 640.dp)
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            topDrawerOverlays()
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .widthIn(max = 520.dp)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = if (isCompactLandscape) 6.dp else 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            contextualBottomOverlays()
+                        }
+                    }
+
+                    // Landscape Docked Right Inspector Pane
+                    AnimatedVisibility(
+                        visible = showInspector,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.98f),
+                            tonalElevation = 4.dp,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(layoutInfo.inspectorWidthDp.dp)
+                        ) {
+                            InspectorPanelContent(
+                                vm = vm,
+                                project = project,
+                                glyph = glyph,
+                                itemId = itemId,
+                                inspectorTab = inspectorTab,
+                                onTabChange = { inspectorTab = it },
+                                selectedShapeIdx = selectedShapeIdx,
+                                onSelectShape = {
+                                    selectedShapeIdx = it
+                                    selectedShapeIndices = if (it != null) setOf(it) else emptySet()
+                                    selectedNode = null
+                                    selectedNodes = emptySet()
+                                },
+                                onOpenResize = { idx -> openResizeFor(setOf(idx)) },
+                                onClose = { showInspector = false },
+                                isCompact = isCompactLandscape
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Portrait Full-Bleed Canvas + Floating Chrome
+            draftingCanvas()
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .safeDrawingPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                    tonalElevation = 3.dp,
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { commitActiveTransformPanels(); vm.navigateBack() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(50))
+                                .clickable { showFilmstrip = !showFilmstrip }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            GlyphThumbnail(
+                                glyph = glyph,
+                                revision = vm.revision,
+                                pathCache = vm.pathCache,
+                                upm = font.upm,
+                                ascent = font.ascent,
+                                descent = font.descent,
+                                project = project,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Text(
+                                text = glyph.hexLabel,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = { commitActiveTransformPanels(); vm.undoActiveGlyph(itemId) },
+                            enabled = canUndo
+                        ) {
+                            Icon(StudioIcons.Undo, contentDescription = "Undo")
+                        }
+                        IconButton(
+                            onClick = { commitActiveTransformPanels(); vm.redoActiveGlyph(itemId) },
+                            enabled = canRedo
+                        ) {
+                            Icon(StudioIcons.Redo, contentDescription = "Redo")
+                        }
+                        if (baseCodePoint != null && baseCodePoint > 0 && (hasPosVariants || isRtlOrJoining)) {
+                            IconButton(onClick = { showFormsToggle = !showFormsToggle }) {
+                                Icon(
+                                    StudioIcons.Forms,
+                                    contentDescription = "Positional forms",
+                                    tint = if (showFormsStrip) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        IconButton(onClick = { showInspector = true }) {
+                            Icon(StudioIcons.Tune, contentDescription = "Metrics, layers & guides")
+                        }
+                        Box {
+                            IconButton(onClick = { showMoreMenu = true }) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More")
+                            }
+                            moreMenuDropdown()
+                        }
+                    }
+                }
+                topDrawerOverlays()
+            }
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .safeDrawingPadding()
+                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                contextualBottomOverlays()
+
+                val compactWidth = layoutInfo.widthDp < 400
+                val toolBtnSize = if (compactWidth) 36.dp else 40.dp
+                val toolIconSize = if (compactWidth) 19.dp else 22.dp
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (compactWidth) 6.dp else 8.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp)
                 ) {
                     StudioFloatingDock(expanded = true, vibrant = false) {
                         DrawTool.entries.forEach { tool ->
                             val active = tool == activeTool
+                            val toolBg by animateColorAsState(
+                                if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                animationSpec = StudioMotion.colorSpring,
+                                label = "toolBg"
+                            )
+                            val toolFg by animateColorAsState(
+                                if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                animationSpec = StudioMotion.colorSpring,
+                                label = "toolFg"
+                            )
                             Surface(
                                 shape = if (active) CircleShape else RoundedCornerShape(12.dp),
-                                color = if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                color = toolBg,
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(toolBtnSize)
                                     .clip(if (active) CircleShape else RoundedCornerShape(12.dp))
                                     .clickable {
                                         if (showResizePanel && tool != DrawTool.SELECT) applyResize()
@@ -2284,9 +2875,8 @@ fun DrawStudioScreen(
                                     Icon(
                                         imageVector = tool.icon,
                                         contentDescription = tool.label,
-                                        tint = if (active) MaterialTheme.colorScheme.onPrimary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(22.dp)
+                                        tint = toolFg,
+                                        modifier = Modifier.size(toolIconSize)
                                     )
                                 }
                             }
@@ -2294,34 +2884,7 @@ fun DrawStudioScreen(
                     }
 
                     FloatingActionButton(
-                        onClick = {
-                            when (activeTool) {
-                                DrawTool.PEN -> {
-                                    if (penPoints.size >= 2) {
-                                        val newPath = PathData(name = "Path ${glyph.shapes.size + 1}", pathPoints = penPoints.toList())
-                                        val newIdx = glyph.shapes.size
-                                        vm.commitGlyphChange(itemId, glyph.copy(shapes = glyph.shapes + newPath))
-                                        penPoints.clear()
-                                        selectedShapeIdx = newIdx
-                                        selectedShapeIndices = setOf(newIdx)
-                                        activeTool = DrawTool.NODE
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    }
-                                }
-                                DrawTool.NODE -> {
-                                    val targetIdx = selectedShapeIdx ?: glyph.shapes.indexOfLast { it is PathData }
-                                    val path = glyph.shapes.getOrNull(targetIdx) as? PathData
-                                    if (path != null && path.pathPoints.size >= 2) {
-                                        val segIdx = selectedNode?.pointIndex ?: 0
-                                        val updated = BezierMath.insertPointOnSegment(path, segIdx, 0.5)
-                                        val shapes = glyph.shapes.toMutableList()
-                                        shapes[targetIdx] = updated
-                                        vm.commitGlyphChange(itemId, glyph.copy(shapes = shapes))
-                                    }
-                                }
-                                else -> showInspector = !showInspector
-                            }
-                        },
+                        onClick = ::performContextAction,
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.size(48.dp)
@@ -2340,124 +2903,6 @@ fun DrawStudioScreen(
                         )
                     }
                 }
-            }
-        }
-
-        // Landscape Left VerticalFloatingToolbar + Context FAB
-        if (isLandscape) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .safeDrawingPadding()
-                    .padding(start = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                StudioVerticalFloatingDock(expanded = true, vibrant = false) {
-                    DrawTool.entries.forEach { tool ->
-                        val active = tool == activeTool
-                        Surface(
-                            shape = if (active) CircleShape else RoundedCornerShape(12.dp),
-                            color = if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(if (active) CircleShape else RoundedCornerShape(12.dp))
-                                .clickable {
-                                    if (showResizePanel && tool != DrawTool.SELECT) applyResize()
-                                    if (showRotatePanel && tool != DrawTool.SELECT) applyRotate()
-                                    activeTool = tool
-                                    toolHintText = tool.label
-                                }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = tool.icon,
-                                    contentDescription = tool.label,
-                                    tint = if (active) MaterialTheme.colorScheme.onPrimary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(21.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-                FloatingActionButton(
-                    onClick = {
-                        when (activeTool) {
-                            DrawTool.PEN -> {
-                                if (penPoints.size >= 2) {
-                                    val newPath = PathData(name = "Path ${glyph.shapes.size + 1}", pathPoints = penPoints.toList())
-                                    val newIdx = glyph.shapes.size
-                                    vm.commitGlyphChange(itemId, glyph.copy(shapes = glyph.shapes + newPath))
-                                    penPoints.clear()
-                                    selectedShapeIdx = newIdx
-                                    selectedShapeIndices = setOf(newIdx)
-                                    activeTool = DrawTool.NODE
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                }
-                            }
-                            DrawTool.NODE -> {
-                                val targetIdx = selectedShapeIdx ?: glyph.shapes.indexOfLast { it is PathData }
-                                val path = glyph.shapes.getOrNull(targetIdx) as? PathData
-                                if (path != null && path.pathPoints.size >= 2) {
-                                    val segIdx = selectedNode?.pointIndex ?: 0
-                                    val updated = BezierMath.insertPointOnSegment(path, segIdx, 0.5)
-                                    val shapes = glyph.shapes.toMutableList()
-                                    shapes[targetIdx] = updated
-                                    vm.commitGlyphChange(itemId, glyph.copy(shapes = shapes))
-                                }
-                            }
-                            else -> showInspector = !showInspector
-                        }
-                    },
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(46.dp)
-                ) {
-                    Icon(
-                        imageVector = when (activeTool) {
-                            DrawTool.PEN -> Icons.Default.Check
-                            DrawTool.NODE -> Icons.Default.Add
-                            else -> StudioIcons.Tune
-                        },
-                        contentDescription = "Context action"
-                    )
-                }
-            }
-        }
-
-        // Landscape Docked Right Inspector Pane
-        AnimatedVisibility(
-            visible = isLandscape && showInspector,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .safeDrawingPadding()
-                .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
-                tonalElevation = 6.dp,
-                shadowElevation = 6.dp,
-                modifier = Modifier.width(268.dp)
-            ) {
-                InspectorPanelContent(
-                    vm = vm,
-                    project = project,
-                    glyph = glyph,
-                    itemId = itemId,
-                    inspectorTab = inspectorTab,
-                    onTabChange = { inspectorTab = it },
-                    selectedShapeIdx = selectedShapeIdx,
-                    onSelectShape = {
-                        selectedShapeIdx = it
-                        selectedShapeIndices = if (it != null) setOf(it) else emptySet()
-                    },
-                    onOpenResize = { idx -> openResizeFor(setOf(idx)) },
-                    onClose = { showInspector = false }
-                )
             }
         }
     }
@@ -2493,6 +2938,7 @@ fun DrawStudioScreen(
             pathCache = vm.pathCache,
             onInsert = { srcId, asLinked, spec ->
                 showInsertSheet = false
+                commitActiveTransformPanels()
                 val range = vm.insertFromItem(
                     targetItemId = itemId,
                     sourceItemId = srcId,
@@ -2530,6 +2976,7 @@ fun DrawStudioScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        commitActiveTransformPanels()
                         val indices = selectedShapeIndices.ifEmpty { selectedShapeIdx?.let { setOf(it) }.orEmpty() }
                         val label = compName.trim().ifBlank { "Component ${project.components.size + 1}" }
                         val id = vm.extractSelectionToComponent(itemId, indices, label)
@@ -2561,22 +3008,32 @@ private fun InspectorPanelContent(
     selectedShapeIdx: Int?,
     onSelectShape: (Int?) -> Unit,
     onOpenResize: (Int) -> Unit,
-    onClose: (() -> Unit)?
+    onClose: (() -> Unit)?,
+    isCompact: Boolean = false
 ) {
     val font = project.settings.font
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 14.dp)
-            .padding(bottom = if (onClose == null) 14.dp else 0.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(
+                horizontal = if (isCompact) 10.dp else 16.dp,
+                vertical = if (isCompact) 10.dp else 14.dp
+            )
+            .padding(bottom = if (onClose == null) 14.dp else 10.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isCompact) 10.dp else 12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(glyph.hexLabel, style = MaterialTheme.typography.titleLarge)
+            Text(
+                glyph.hexLabel,
+                style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             if (onClose != null) {
                 IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Default.Close, contentDescription = "Close inspector")
@@ -2585,20 +3042,35 @@ private fun InspectorPanelContent(
         }
         StudioSegmentedGroup(
             options = listOf("Metrics", "Layers", "Guides"),
-            selectedIndex = inspectorTab,
+            selectedIndex = inspectorTab.coerceIn(0, 2),
             onSelect = onTabChange,
             modifier = Modifier.fillMaxWidth()
         )
         when (inspectorTab) {
             0 -> {
+                val defaultAdv = font.resolvedDefaultAdvanceWidth()
+                val glyphBounds = remember(glyph.id, glyph.shapes, vm.revision) {
+                    BezierMath.glyphBounds(glyph, project)
+                }
                 var width by remember(glyph.advanceWidth) { mutableDoubleStateOf(glyph.advanceWidth) }
                 var showWidthDialog by remember { mutableStateOf(false) }
+                val sliderMin = minOf(-font.upm * 0.5f, width.toFloat())
+                val sliderMax = maxOf(font.upm * 1.5f, defaultAdv.toFloat() * 1.5f, width.toFloat())
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Width", style = MaterialTheme.typography.labelMedium)
+                    Column {
+                        Text("Width", style = MaterialTheme.typography.labelMedium)
+                        val lsbTxt = glyphBounds?.let { it.minX.roundToInt().toString() } ?: "—"
+                        val rsbTxt = glyphBounds?.let { (width - it.maxX).roundToInt().toString() } ?: "—"
+                        Text(
+                            "LSB $lsbTxt · RSB $rsbTxt",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -2607,7 +3079,7 @@ private fun InspectorPanelContent(
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.surfaceContainerHighest,
                             modifier = Modifier.size(28.dp).clip(CircleShape).clickable {
-                                val next = (width - 10.0).coerceAtLeast(-font.upm.toDouble())
+                                val next = (width - 10.0).coerceAtLeast(-32768.0)
                                 width = next
                                 vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = next))
                             }
@@ -2628,7 +3100,7 @@ private fun InspectorPanelContent(
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.surfaceContainerHighest,
                             modifier = Modifier.size(28.dp).clip(CircleShape).clickable {
-                                val next = (width + 10.0).coerceAtMost(font.upm * 1.5)
+                                val next = (width + 10.0).coerceAtMost(65535.0)
                                 width = next
                                 vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = next))
                             }
@@ -2636,24 +3108,36 @@ private fun InspectorPanelContent(
                     }
                 }
                 Slider(
-                    value = width.toFloat().coerceIn(-font.upm * 0.5f, font.upm * 1.5f),
+                    value = width.toFloat().coerceIn(sliderMin, sliderMax),
                     onValueChange = { width = it.toDouble() },
                     onValueChangeFinished = {
                         vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = width))
                     },
-                    valueRange = (-font.upm * 0.5f)..(font.upm * 1.5f)
+                    valueRange = sliderMin..sliderMax
                 )
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
-                        val b = BezierMath.glyphBounds(glyph, project)
-                        val fit = (b?.maxX ?: 400.0) + 60.0
-                        width = fit
-                        vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = fit))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
+                            val b = BezierMath.glyphBounds(glyph, project)
+                            val fit = ((b?.maxX ?: 400.0) + 60.0).coerceAtLeast(0.0)
+                            width = fit
+                            vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = fit))
+                        }
+                    ) {
+                        Text("Auto width", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
                     }
-                ) {
-                    Text("Auto width", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
+                            width = defaultAdv
+                            vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = defaultAdv))
+                        }
+                    ) {
+                        Text("Default (${defaultAdv.roundToInt()})", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
+                    }
                 }
                 if (showWidthDialog) {
                     var txt by remember(width) { mutableStateOf(width.roundToInt().toString()) }
@@ -2671,7 +3155,7 @@ private fun InspectorPanelContent(
                         },
                         confirmButton = {
                             TextButton(onClick = {
-                                txt.trim().toDoubleOrNull()?.coerceIn(-font.upm * 2.0, font.upm * 2.0)?.let { v ->
+                                txt.trim().toDoubleOrNull()?.coerceIn(-32768.0, 65535.0)?.let { v ->
                                     width = v
                                     vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = v))
                                 }
@@ -2683,6 +3167,49 @@ private fun InspectorPanelContent(
                         }
                     )
                 }
+                if (itemId !in project.components) {
+                    val curJoining = project.neography.joiningTypes[itemId] ?: JoiningType.NON
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Joining", style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                        ) {
+                            JoiningType.entries.forEach { jt ->
+                                val active = jt == curJoining
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (active) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable {
+                                            if (jt != curJoining) {
+                                                vm.updateJoiningType(itemId, jt)
+                                            }
+                                        }
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp)
+                                    ) {
+                                        Text(
+                                            text = jt.name,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (active) MaterialTheme.colorScheme.onPrimary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             1 -> {
                 if (glyph.shapes.isEmpty()) {
@@ -2690,10 +3217,7 @@ private fun InspectorPanelContent(
                 } else {
                     val thumbTint = MaterialTheme.colorScheme.onSurface
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 280.dp)
-                            .verticalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                     glyph.shapes.forEachIndexed { idx, s ->
@@ -2702,6 +3226,8 @@ private fun InspectorPanelContent(
                         val isVis = path?.visible ?: true
                         val isLock = path?.locked ?: false
                         val layerPaths = if (path != null) listOf(path) else if (comp != null) ShapeResolver.resolveComponentInstance(comp, project) else emptyList()
+                        val layerBtnSize = if (isCompact) 24.dp else 28.dp
+                        val layerArrowSize = if (isCompact) 22.dp else 26.dp
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2711,20 +3237,20 @@ private fun InspectorPanelContent(
                                     else MaterialTheme.colorScheme.surfaceContainer
                                 )
                                 .clickable { onSelectShape(idx) }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                .padding(horizontal = if (isCompact) 6.dp else 8.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompact) 3.dp else 6.dp)
                         ) {
                             // Shape preview thumbnail (supports both PathData and linked ComponentInstanceData!)
                             Box(
                                 modifier = Modifier
-                                    .size(32.dp)
+                                    .size(if (isCompact) 26.dp else 32.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceContainerLowest),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (layerPaths.isNotEmpty()) {
-                                    Canvas(modifier = Modifier.size(24.dp)) {
+                                    Canvas(modifier = Modifier.size(if (isCompact) 20.dp else 24.dp)) {
                                         val b = BezierMath.pathsBounds(layerPaths) ?: return@Canvas
                                         val span = max(1f, max(b.width.toFloat(), b.height.toFloat()))
                                         val sc = (size.minDimension * 0.85f) / span
@@ -2744,6 +3270,8 @@ private fun InspectorPanelContent(
                                 Text(
                                     s.name,
                                     style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = if (isVis) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                                 )
                                 if (comp != null) {
@@ -2785,7 +3313,7 @@ private fun InspectorPanelContent(
                             if (comp != null) {
                                 IconButton(
                                     onClick = { vm.navigateTo(AppScreen.Draw(comp.link)) },
-                                    modifier = Modifier.size(26.dp)
+                                    modifier = Modifier.size(layerArrowSize)
                                 ) {
                                     Icon(StudioIcons.LinkIcon, contentDescription = "Edit linked source", modifier = Modifier.size(18.dp))
                                 }
@@ -2800,7 +3328,7 @@ private fun InspectorPanelContent(
                                             onSelectShape(idx)
                                         }
                                     },
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(layerBtnSize)
                                 ) {
                                     Icon(StudioIcons.Unlink, contentDescription = "Unlink to paths", modifier = Modifier.size(18.dp))
                                 }
@@ -2811,7 +3339,7 @@ private fun InspectorPanelContent(
                                         shapes[idx] = path.copy(visible = !path.visible)
                                         vm.commitGlyphChange(itemId, glyph.copy(shapes = shapes))
                                     },
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(layerBtnSize)
                                 ) {
                                     Icon(
                                         if (isVis) StudioIcons.Eye else StudioIcons.EyeOff,
@@ -2825,7 +3353,7 @@ private fun InspectorPanelContent(
                                         shapes[idx] = path.copy(locked = !path.locked)
                                         vm.commitGlyphChange(itemId, glyph.copy(shapes = shapes))
                                     },
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(layerBtnSize)
                                 ) {
                                     Icon(
                                         if (isLock) StudioIcons.Lock else StudioIcons.Unlock,
@@ -2842,7 +3370,7 @@ private fun InspectorPanelContent(
                                     onSelectShape(idx - 1)
                                     vm.commitGlyphChange(itemId, glyph.copy(shapes = next))
                                 },
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(layerArrowSize)
                             ) {
                                 Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move layer up", modifier = Modifier.size(16.dp))
                             }
@@ -2854,7 +3382,7 @@ private fun InspectorPanelContent(
                                     onSelectShape(idx + 1)
                                     vm.commitGlyphChange(itemId, glyph.copy(shapes = next))
                                 },
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(layerArrowSize)
                             ) {
                                 Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move layer down", modifier = Modifier.size(16.dp))
                             }
@@ -2864,7 +3392,7 @@ private fun InspectorPanelContent(
                                     onSelectShape(null)
                                     vm.commitGlyphChange(itemId, glyph.copy(shapes = next))
                                 },
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(layerBtnSize)
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = "Delete layer", modifier = Modifier.size(16.dp))
                             }
@@ -2969,8 +3497,8 @@ private fun NodePrecisionPad(
         ControlKind.H1 -> pt.h1
         ControlKind.H2 -> pt.h2
     }
-    var xText by remember(pointIndex, kind, activeCp.coord.x) { mutableStateOf(formatCoord(activeCp.coord.x)) }
-    var yText by remember(pointIndex, kind, activeCp.coord.y) { mutableStateOf(formatCoord(activeCp.coord.y)) }
+    var xText by remember(path.name, pointIndex, kind, activeCp.coord.x) { mutableStateOf(formatCoord(activeCp.coord.x)) }
+    var yText by remember(path.name, pointIndex, kind, activeCp.coord.y) { mutableStateOf(formatCoord(activeCp.coord.y)) }
 
     fun applyTyped() {
         val nx = xText.trim().toDoubleOrNull() ?: activeCp.coord.x
@@ -3135,8 +3663,8 @@ private fun ShapePrecisionPad(
     onNudge: (Double, Double) -> Unit,
     onClose: () -> Unit
 ) {
-    var xText by remember(currentX) { mutableStateOf(currentX?.let(::formatCoord).orEmpty()) }
-    var yText by remember(currentY) { mutableStateOf(currentY?.let(::formatCoord).orEmpty()) }
+    var xText by remember(boundsText, currentX) { mutableStateOf(currentX?.let(::formatCoord).orEmpty()) }
+    var yText by remember(boundsText, currentY) { mutableStateOf(currentY?.let(::formatCoord).orEmpty()) }
     fun applyTyped() {
         val cb = onMoveTo ?: return
         val nx = xText.trim().toDoubleOrNull() ?: currentX ?: return
@@ -3296,6 +3824,8 @@ private fun NibConfigControls(
     onPressureChange: (Boolean) -> Unit
 ) {
     val swatchColor = MaterialTheme.colorScheme.primary
+    var showNibWidthDialog by remember { mutableStateOf(false) }
+    val nibSliderMax = maxOf(120f, width)
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -3317,15 +3847,32 @@ private fun NibConfigControls(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Width ${width.roundToInt()}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Width", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.clip(RoundedCornerShape(50)).clickable { showNibWidthDialog = true }
+                            ) {
+                                Text(
+                                    width.roundToInt().toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                         IconButton(onClick = onToggleExpanded, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Default.Close, contentDescription = "Close nib panel", modifier = Modifier.size(16.dp))
                         }
                     }
                     Slider(
-                        value = width,
+                        value = width.coerceIn(1f, nibSliderMax),
                         onValueChange = onWidthChange,
-                        valueRange = 8f..120f
+                        valueRange = 1f..nibSliderMax
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3413,6 +3960,32 @@ private fun NibConfigControls(
                 )
             }
         }
+    }
+    if (showNibWidthDialog) {
+        var txt by remember(width) { mutableStateOf(width.roundToInt().toString()) }
+        AlertDialog(
+            onDismissRequest = { showNibWidthDialog = false },
+            title = { Text("Nib width") },
+            text = {
+                OutlinedTextField(
+                    value = txt,
+                    onValueChange = { txt = it },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    placeholder = { Text("1..300") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    txt.trim().toFloatOrNull()?.coerceIn(1f, 300f)?.let(onWidthChange)
+                    showNibWidthDialog = false
+                }) { Text("Apply") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNibWidthDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 

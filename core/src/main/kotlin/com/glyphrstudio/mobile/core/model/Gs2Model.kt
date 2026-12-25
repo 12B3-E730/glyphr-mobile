@@ -40,7 +40,7 @@ fun parseCodePointToken(raw: String): Int? {
     val parsed = when {
         s.startsWith("0x", ignoreCase = true) -> s.substring(2).toIntOrNull(16)
         s.startsWith("U+", ignoreCase = true) -> s.substring(2).toIntOrNull(16)
-        else -> s.toIntOrNull() ?: s.toDoubleOrNull()?.toInt()
+        else -> s.toIntOrNull() ?: s.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
     }
     return parsed?.takeIf { it in 0..0x10FFFF }
 }
@@ -87,7 +87,9 @@ object GsubListSerializer : KSerializer<List<Int>> {
         if (el !is JsonArray) return emptyList()
         return el.mapNotNull { item ->
             val p = item as? JsonPrimitive ?: return@mapNotNull null
-            p.intOrNull ?: p.contentOrNull?.let(::parseCodePointToken)
+            p.intOrNull ?: p.contentOrNull?.let { s ->
+                parseCodePointToken(s) ?: s.takeIf { it.codePointCount(0, it.length) == 1 }?.codePointAt(0)
+            }
         }
     }
 
@@ -192,6 +194,11 @@ data class GlyphrProject(
         item.id.startsWith("calt-") -> copy(contextualAlternatives = contextualAlternatives + (item.id to item))
         item.id.startsWith("pos-") -> copy(positionalAlternatives = positionalAlternatives + (item.id to item))
         item.id.startsWith("comp-") -> copy(components = components + (item.id to item))
+        item.id in glyphs -> copy(glyphs = glyphs + (item.id to item))
+        item.id in components -> copy(components = components + (item.id to item))
+        item.id in ligatures -> copy(ligatures = ligatures + (item.id to item))
+        item.id in contextualAlternatives -> copy(contextualAlternatives = contextualAlternatives + (item.id to item))
+        item.id in positionalAlternatives -> copy(positionalAlternatives = positionalAlternatives + (item.id to item))
         else -> this
     }
 
@@ -199,22 +206,33 @@ data class GlyphrProject(
         get() = glyphs.values.count { it.shapes.isNotEmpty() }
 
     companion object {
-        fun fromTemplate(name: String, template: ScriptTemplate): GlyphrProject {
+        fun fromTemplate(
+            name: String,
+            template: ScriptTemplate,
+            fontMetrics: FontMeta? = null
+        ): GlyphrProject {
+            val cleanName = name.ifBlank { "My Script" }
             val id = "g2_" + (1..10).map { "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".random() }.joinToString("")
+            val baseFont = fontMetrics ?: FontMeta()
+            val safeUpm = baseFont.upm.coerceIn(16, 16384)
+            val resolvedFont = baseFont.copy(
+                family = cleanName,
+                style = baseFont.style.ifBlank { "Regular" },
+                upm = safeUpm,
+                defaultAdvanceWidth = (baseFont.defaultAdvanceWidth ?: kotlin.math.round(safeUpm * 0.55).toInt())
+                    .coerceIn(0, 65535)
+            )
             return GlyphrProject(
                 settings = ProjectSettingsWrapper(
                     project = ProjectMeta(
-                        name = name.ifBlank { "My Script" },
+                        name = cleanName,
                         id = id,
                         latestVersion = "2.10.9",
                         initialVersion = "2.10.9",
                         exportFormat = "ttf",
                         characterRanges = listOf(template.range)
                     ),
-                    font = FontMeta(
-                        family = name.ifBlank { "My Script" },
-                        style = "Regular"
-                    )
+                    font = resolvedFont
                 ),
                 neography = NeographyData(
                     writingDirection = template.direction,
@@ -298,11 +316,35 @@ data class FontMeta(
     val xHeight: Int = 500,
     val overshoot: Int = 20,
     val lineGap: Int = 0,
+    val defaultAdvanceWidth: Int? = null,
     val weight: Int = 400,
     val italicAngle: Double = 0.0,
     val designer: String = "",
     val license: String = ""
-)
+) {
+    /** Universal default advance width used for new glyphs, rules, and uncreated glyphs in shaping/export. */
+    fun resolvedDefaultAdvanceWidth(): Double =
+        (defaultAdvanceWidth ?: kotlin.math.round(upm.coerceIn(16, 16384) * 0.55).toInt()).toDouble()
+
+    /** Returns a copy of these metrics proportionally scaled to [newUpm]. */
+    fun scaledForUpm(newUpm: Int): FontMeta {
+        val safeOld = upm.coerceAtLeast(16).toDouble()
+        val safeNew = newUpm.coerceIn(16, 16384)
+        val ratio = safeNew / safeOld
+        fun s(v: Int) = kotlin.math.round(v * ratio).toInt()
+        val curAdv = defaultAdvanceWidth ?: kotlin.math.round(safeOld * 0.55).toInt()
+        return copy(
+            upm = safeNew,
+            ascent = s(ascent),
+            descent = s(descent),
+            capHeight = s(capHeight),
+            xHeight = s(xHeight),
+            overshoot = s(overshoot).coerceAtLeast(0),
+            lineGap = s(lineGap),
+            defaultAdvanceWidth = s(curAdv).coerceIn(0, 65535)
+        )
+    }
+}
 
 @Serializable
 data class GlyphData(
@@ -335,14 +377,14 @@ data class GlyphData(
 
     val displayChar: String
         get() {
-            val cp = codePoint ?: positional?.target ?: contextual?.target
-            return if (cp != null && cp in 0..0x10FFFF) String(Character.toChars(cp)) else ""
+            val cp = codePoint ?: positional?.target?.takeIf { it > 0 } ?: contextual?.target?.takeIf { it > 0 }
+            return if (cp != null && cp in 1..0x10FFFF) String(Character.toChars(cp)) else ""
         }
 
     val hexLabel: String
         get() {
-            val cp = codePoint ?: positional?.target ?: contextual?.target
-            return if (cp != null) "U+${cp.toString(16).uppercase().padStart(4, '0')}" else id
+            val cp = codePoint ?: positional?.target?.takeIf { it > 0 } ?: contextual?.target?.takeIf { it > 0 }
+            return if (cp != null && cp in 0..0x10FFFF) "U+${cp.toString(16).uppercase().padStart(4, '0')}" else id
         }
 }
 
@@ -457,7 +499,7 @@ data class KernGroupData(
 ) {
     val isContextualOrSequence: Boolean
         get() = sequence.size > 2 || backtrackPattern.isNotEmpty() || lookaheadPattern.isNotEmpty() ||
-            (sequence.size == 1 && (deltaX != 0.0 || deltaY != 0.0 || deltaAdvance != 0.0))
+            (sequence.size == 1 && (value != 0.0 || deltaX != 0.0 || deltaY != 0.0 || deltaAdvance != 0.0))
 
     val effectiveSequenceSlots: List<String>
         get() = sequence.ifEmpty {
@@ -724,11 +766,11 @@ object Gs2Json {
     private fun parseGsubFromLigatureId(id: String): List<Int> {
         if (!id.startsWith("liga-")) return emptyList()
         val parts = id.removePrefix("liga-").split('-').filter { it.isNotEmpty() }
-        return parts.mapNotNull { tok ->
+        return parts.flatMap { tok ->
             if (tok.startsWith("0x", ignoreCase = true) || tok.startsWith("U+", ignoreCase = true)) {
-                parseCodePointToken(tok)
+                listOfNotNull(parseCodePointToken(tok))
             } else {
-                tok.codePointAt(0)
+                tok.codePoints().toArray().toList()
             }
         }
     }
@@ -786,7 +828,7 @@ object Gs2Json {
         // Reconstruct missing metadata from upstream-style IDs (matches src/project_data/glyph.js)
         val fixedLigas = base.ligatures.mapValues { (k, lig) ->
             val withId = if (lig.id.isBlank()) lig.copy(id = k) else lig
-            if (withId.gsub.isEmpty()) withId.copy(gsub = parseGsubFromLigatureId(withId.id)) else withId
+            if (withId.gsub.isEmpty() && withId.gsubPattern.isEmpty()) withId.copy(gsub = parseGsubFromLigatureId(withId.id)) else withId
         }
         val fixedCalts = base.contextualAlternatives.mapValues { (k, c) ->
             val withId = if (c.id.isBlank()) c.copy(id = k) else c
@@ -806,6 +848,9 @@ object Gs2Json {
     }
 
     fun encode(project: GlyphrProject): String {
+        if (project.extras.isEmpty()) {
+            return codec.encodeToString(GlyphrProject.serializer(), project)
+        }
         val baseObj = codec.encodeToJsonElement(GlyphrProject.serializer(), project.copy(extras = emptyMap())).jsonObject
         val merged = buildJsonObject {
             for ((k, v) in baseObj) {

@@ -40,7 +40,14 @@ object BezierRefitter {
             val d2 = abs((p2.x - p3.x) * dy - (p2.y - p3.y) * dx)
             val chordLen = hypot(dx, dy)
             val maxDev = if (chordLen > EPS) max(d1, d2) / chordLen else max(hypot(p1.x - p0.x, p1.y - p0.y), hypot(p2.x - p0.x, p2.y - p0.y))
-            if (maxDev <= tol) {
+            val withinChord = if (maxDev <= tol && chordLen > EPS) {
+                val proj1 = ((p1.x - p0.x) * dx + (p1.y - p0.y) * dy) / chordLen
+                val proj2 = ((p2.x - p0.x) * dx + (p2.y - p0.y) * dy) / chordLen
+                proj1 in -tol..(chordLen + tol) && proj2 in -tol..(chordLen + tol)
+            } else {
+                true
+            }
+            if (maxDev <= tol && withinChord) {
                 out.add(p3)
                 return
             }
@@ -159,7 +166,7 @@ object BezierRefitter {
             val maxXi = poly.indices.maxBy { poly[it].x }
             val minYi = poly.indices.minBy { poly[it].y }
             val maxYi = poly.indices.maxBy { poly[it].y }
-            splitIndices = listOf(minXi, maxXi, minYi, maxYi).distinct().sorted()
+            splitIndices = (splitIndices + listOf(minXi, maxXi, minYi, maxYi)).distinct().sorted()
         }
 
         // Fit each chain between consecutive split indices into 1 line or 1+ cubic Bézier segments.
@@ -292,11 +299,15 @@ object BezierRefitter {
                 val uPrime = reparameterize(pts, first, last, uCur, bez)
                 val nextBez = generateBezier(pts, first, last, uPrime, tHat1, tHat2)
                 val (err, sIdx) = computeMaxError(pts, first, last, nextBez, uPrime)
-                bez = nextBez
-                maxErr = err
-                splitIdx = sIdx
-                uCur = uPrime
-                if (maxErr < maxErrorSq) return listOf(bez)
+                if (err < maxErr) {
+                    bez = nextBez
+                    maxErr = err
+                    splitIdx = sIdx
+                    uCur = uPrime
+                    if (maxErr < maxErrorSq) return listOf(bez)
+                } else {
+                    break
+                }
             }
         }
 
@@ -543,19 +554,24 @@ object BezierRefitter {
             changed = false
             val next = ArrayList<Vec2>(cur.size)
             val m = cur.size
-            for (i in 0 until m) {
-                val prev = cur[(i - 1 + m) % m]
+            var i = 0
+            var droppedPrev = false
+            while (i < m) {
+                val prev = if (next.isNotEmpty()) next.last() else cur[(i - 1 + m) % m]
                 val curr = cur[i]
                 val nxt = cur[(i + 1) % m]
                 val dx = nxt.x - prev.x; val dy = nxt.y - prev.y
                 val len = hypot(dx, dy)
                 val dist = if (len > EPS) abs((curr.x - prev.x) * dy - (curr.y - prev.y) * dx) / len else 0.0
                 val along = if (len > EPS) ((curr.x - prev.x) * dx + (curr.y - prev.y) * dy) / (len * len) else -1.0
-                if (dist <= epsilon && along in 0.0..1.0) {
+                if (!droppedPrev && dist <= epsilon && along in 0.0..1.0 && (next.size + (m - i - 1)) >= 3) {
                     changed = true
+                    droppedPrev = true
                 } else {
                     next.add(curr)
+                    droppedPrev = false
                 }
+                i++
             }
             if (next.size >= 3) cur = next else break
         }

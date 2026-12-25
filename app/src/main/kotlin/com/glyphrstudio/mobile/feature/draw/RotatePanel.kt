@@ -199,7 +199,7 @@ fun RotatePanel(
                     onValueChange = { txt = it },
                     singleLine = true,
                     suffix = { Text("°") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     modifier = Modifier.fillMaxWidth()
                 )
             },

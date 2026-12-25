@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -19,24 +20,35 @@ import com.glyphrstudio.mobile.core.geometry.ShapeOps
 import com.glyphrstudio.mobile.core.geometry.ShapeResolver
 import com.glyphrstudio.mobile.core.model.CharacterRangeData
 import com.glyphrstudio.mobile.core.model.ComponentInstanceData
+import com.glyphrstudio.mobile.core.model.FontMeta
 import com.glyphrstudio.mobile.core.model.GlyphAnchorData
 import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphShapeData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
+import com.glyphrstudio.mobile.core.model.JoiningType
 import com.glyphrstudio.mobile.core.model.PathData
 import com.glyphrstudio.mobile.core.model.PositionalRuleData
 import com.glyphrstudio.mobile.core.model.ScaleAnchor
 import com.glyphrstudio.mobile.core.model.ScriptTemplate
+import com.glyphrstudio.mobile.core.model.canonicalGlyphId
+import com.glyphrstudio.mobile.core.model.parseCodePointToken
 import com.glyphrstudio.mobile.core.shaper.ScriptShaper
 import com.glyphrstudio.mobile.data.ProjectRepository
 import com.glyphrstudio.mobile.data.ProjectSummary
+import com.glyphrstudio.mobile.feature.tutorial.TutorialStore
 import com.glyphrstudio.mobile.fontio.FontFluxEngine
 import com.glyphrstudio.mobile.fontio.Gs2ToFontFlux
 import com.glyphrstudio.mobile.ui.designsystem.StudioThemeMode
 import com.glyphrstudio.mobile.ui.rendering.GlyphPathCache
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
 
 enum class WorkspaceTab(val label: String) {
     GLYPHS("Glyphs"),
@@ -49,12 +61,22 @@ sealed interface AppScreen {
     data object Workspace : AppScreen
     data class Draw(val itemId: String) : AppScreen
     data class Settings(val inProject: Boolean = false) : AppScreen
+    data class Tutorial(val initialChapter: Int = 0) : AppScreen
 }
 
 class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     val repository = ProjectRepository(app)
     val pathCache = GlyphPathCache(1024)
+    private val tutorialStore = TutorialStore(app)
+
+    var hasDismissedTutorialBanner by mutableStateOf(tutorialStore.isBannerDismissed())
+        private set
+    var completedTutorialChapters by mutableStateOf(tutorialStore.completedChapters())
+        private set
+    var dismissedTips by mutableStateOf(tutorialStore.dismissedTips())
+        private set
+    var pendingOpenNewScript by mutableStateOf(false)
 
     var projects by mutableStateOf<List<ProjectSummary>>(emptyList())
         private set
@@ -97,7 +119,21 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     var isCompilingPreview by mutableStateOf(false)
         private set
 
-    var activeDrawHistory = GlyphHistory(maxEntries = 50)
+    private val drawHistories = mutableMapOf<String, GlyphHistory>()
+    var historyVersion by mutableIntStateOf(0)
+        private set
+
+    fun historyFor(itemId: String): GlyphHistory =
+        drawHistories.getOrPut(itemId) { GlyphHistory(maxEntries = 50) }
+
+    fun notifyHistoryChanged() {
+        historyVersion++
+    }
+
+    val activeDrawHistory: GlyphHistory
+        get() = historyFor((currentScreen as? AppScreen.Draw)?.itemId ?: "")
+
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var autosaveJob: Job? = null
     private var dirty = false
     private var reverseLinks: Map<String, Set<String>> = emptyMap()
@@ -108,6 +144,34 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun invalidateItemAndDependents(itemId: String) {
         pathCache.invalidateAll(ShapeResolver.collectDependentIds(itemId, reverseLinks))
+    }
+
+    fun invalidateItems(itemIds: Iterable<String>) {
+        val all = mutableSetOf<String>()
+        for (id in itemIds) {
+            all += ShapeResolver.collectDependentIds(id, reverseLinks)
+        }
+        if (all.isNotEmpty()) pathCache.invalidateAll(all)
+    }
+
+    private fun resetProjectSession(id: String?, proj: GlyphrProject?) {
+        autosaveJob?.cancel()
+        autosaveJob = null
+        dirty = false
+        drawHistories.clear()
+        historyVersion++
+        pathCache.clear()
+        currentProjectId = id
+        currentProject = proj
+        rebuildReverseLinks(proj)
+        previewTypeface = null
+        previewTypefaceError = null
+        revision++
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        saveNowIfDirty()
     }
 
     init {
@@ -123,9 +187,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun navigateTo(screen: AppScreen) {
-        if (screen is AppScreen.Draw) {
-            activeDrawHistory.clear()
-        }
+        if (screen is AppScreen.Draw && screen == currentScreen) return
         screenStack = screenStack + screen
     }
 
@@ -133,6 +195,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         if (screenStack.size <= 1) return false
         saveNowIfDirty()
         screenStack = screenStack.dropLast(1)
+        historyVersion++
         return true
     }
 
@@ -142,33 +205,98 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         refreshProjects()
     }
 
-    fun openProject(id: String) {
-        viewModelScope.launch {
-            val loaded = repository.loadProject(id) ?: return@launch
-            pathCache.clear()
-            currentProjectId = id
-            currentProject = loaded
-            rebuildReverseLinks(loaded)
-            revision++
-            screenStack = listOf(AppScreen.Workspace)
+    fun openTutorial(initialChapter: Int = 0) {
+        if (currentScreen is AppScreen.Tutorial) return
+        navigateTo(AppScreen.Tutorial(initialChapter))
+    }
+
+    fun dismissTutorialBanner() {
+        tutorialStore.setBannerDismissed(true)
+        hasDismissedTutorialBanner = true
+    }
+
+    fun markTutorialChapterDone(index: Int, done: Boolean = true) {
+        tutorialStore.setChapterCompleted(index, done)
+        completedTutorialChapters = tutorialStore.completedChapters()
+    }
+
+    fun resetTutorialProgress() {
+        tutorialStore.resetProgress()
+        completedTutorialChapters = emptySet()
+        dismissedTips = emptySet()
+        hasDismissedTutorialBanner = false
+    }
+
+    fun isTipVisible(key: String): Boolean = key !in dismissedTips
+
+    fun dismissTip(key: String) {
+        tutorialStore.setTipDismissed(key, true)
+        dismissedTips = tutorialStore.dismissedTips()
+    }
+
+    fun showTip(key: String) {
+        tutorialStore.setTipDismissed(key, false)
+        dismissedTips = tutorialStore.dismissedTips()
+    }
+
+    fun getDrawNextGlyphId(): String {
+        val project = currentProject ?: return "glyph-0xE000"
+        val firstRange = project.settings.project.characterRanges.firstOrNull { it.enabled && it.end >= it.begin }
+        val nextCp = if (firstRange != null) {
+            (firstRange.begin..firstRange.end).firstOrNull { cp ->
+                val id = "glyph-0x${cp.toString(16).uppercase()}"
+                project.glyphs[id]?.shapes?.isEmpty() != false
+            } ?: firstRange.begin
+        } else 0xE000
+        return "glyph-0x${nextCp.toString(16).uppercase()}"
+    }
+
+    fun updateJoiningType(itemId: String, joiningType: JoiningType) {
+        updateProject { proj ->
+            val nextJoining = if (joiningType == JoiningType.NON) proj.neography.joiningTypes - itemId
+            else proj.neography.joiningTypes + (itemId to joiningType)
+            proj.copy(neography = proj.neography.copy(joiningTypes = nextJoining))
         }
     }
 
-    fun createProject(name: String, template: ScriptTemplate, onDone: () -> Unit = {}) {
+    fun openProject(id: String) {
+        saveNowIfDirty()
+        viewModelScope.launch {
+            try {
+                val loaded = repository.loadProject(id)
+                if (loaded == null) {
+                    statusBanner = "Could not load project."
+                    return@launch
+                }
+                resetProjectSession(id, loaded)
+                screenStack = listOf(AppScreen.Workspace)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Open failed: ${t.message?.take(160)}"
+            }
+        }
+    }
+
+    fun createProject(
+        name: String,
+        template: ScriptTemplate,
+        fontMetrics: FontMeta? = null,
+        onDone: () -> Unit = {}
+    ) {
         if (isCreatingProject) return
+        saveNowIfDirty()
         isCreatingProject = true
         viewModelScope.launch {
             try {
-                val (id, proj) = repository.createProject(name, template)
-                pathCache.clear()
-                currentProjectId = id
-                currentProject = proj
-                rebuildReverseLinks(proj)
-                previewTypeface = null
-                previewTypefaceError = null
-                revision++
+                val (id, proj) = repository.createProject(name, template, fontMetrics)
+                resetProjectSession(id, proj)
                 screenStack = listOf(AppScreen.Workspace)
                 refreshProjects()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Create failed: ${t.message?.take(160)}"
             } finally {
                 isCreatingProject = false
                 onDone()
@@ -178,121 +306,161 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun renameProject(id: String, newName: String) {
         viewModelScope.launch {
-            val updated = repository.renameProject(id, newName) ?: return@launch
-            if (currentProjectId == id) currentProject = updated
-            refreshProjects()
-            statusBanner = "Renamed to \"${updated.settings.project.name}\""
+            try {
+                val updated = repository.renameProject(id, newName) ?: return@launch
+                if (currentProjectId == id) {
+                    currentProject = updated
+                    revision++
+                }
+                refreshProjects()
+                statusBanner = "Renamed to \"${updated.settings.project.name}\""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Rename failed: ${t.message?.take(160)}"
+            }
         }
     }
 
     fun duplicateProject(id: String) {
         viewModelScope.launch {
-            val res = repository.duplicateProject(id) ?: return@launch
-            refreshProjects()
-            statusBanner = "Created \"${res.second.settings.project.name}\""
+            try {
+                val res = repository.duplicateProject(id) ?: return@launch
+                refreshProjects()
+                statusBanner = "Created \"${res.second.settings.project.name}\""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Duplicate failed: ${t.message?.take(160)}"
+            }
         }
     }
 
     fun shareProjectGs2(context: Context, id: String) {
+        val app = getApplication<Application>()
         viewModelScope.launch {
-            val proj = repository.loadProject(id) ?: return@launch
-            val safe = proj.settings.project.name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Script" }
-            val bytes = com.glyphrstudio.mobile.core.model.Gs2Json.encode(proj).toByteArray(Charsets.UTF_8)
-            val file = repository.stageExportFile("$safe.gs2", bytes)
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = "application/json"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try {
+                val proj = repository.loadProject(id) ?: return@launch
+                val safe = proj.settings.project.name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Script" }
+                val bytes = withContext(Dispatchers.Default) {
+                    com.glyphrstudio.mobile.core.model.Gs2Json.encode(proj).toByteArray(Charsets.UTF_8)
+                }
+                val file = repository.stageExportFile("$safe.gs2", bytes)
+                val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(share, "Export $safe.gs2").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                app.startActivity(chooser)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Export failed: ${t.message?.take(180)}"
             }
-            context.startActivity(Intent.createChooser(share, "Export $safe.gs2"))
         }
     }
 
     fun deleteProject(id: String) {
+        if (currentProjectId == id) {
+            resetProjectSession(null, null)
+            screenStack = listOf(AppScreen.Home)
+        }
         viewModelScope.launch {
-            repository.deleteProject(id)
-            refreshProjects()
+            try {
+                repository.deleteProject(id)
+                refreshProjects()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Delete failed: ${t.message?.take(160)}"
+            }
         }
     }
 
     fun importGs2(uri: Uri) {
+        if (isImporting) return
+        saveNowIfDirty()
+        isImporting = true
         viewModelScope.launch {
-            isImporting = true
             try {
-                runCatching { repository.importGs2FromUri(uri) }
-                    .onSuccess { (id, proj) ->
-                        pathCache.clear()
-                        currentProjectId = id
-                        currentProject = proj
-                        rebuildReverseLinks(proj)
-                        previewTypeface = null
-                        previewTypefaceError = null
-                        revision++
-                        screenStack = listOf(AppScreen.Workspace)
-                        refreshProjects()
-                        statusBanner = "Imported \"${proj.settings.project.name}\" (${proj.totalDrawnGlyphs} glyphs)"
-                    }
-                    .onFailure { statusBanner = "Import failed: ${it.message}" }
+                val (id, proj) = repository.importGs2FromUri(uri)
+                resetProjectSession(id, proj)
+                screenStack = listOf(AppScreen.Workspace)
+                refreshProjects()
+                statusBanner = "Imported \"${proj.settings.project.name}\" (${proj.totalDrawnGlyphs} glyphs)"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Import failed: ${t.message?.take(220)}"
             } finally {
                 isImporting = false
             }
         }
     }
 
-    fun importAnyFile(context: Context, uri: Uri) {
+    fun importAnyFile(@Suppress("UNUSED_PARAMETER") context: Context, uri: Uri) {
         if (isImporting) return
+        saveNowIfDirty()
         isImporting = true
         statusBanner = "Importing font..."
+        val app = getApplication<Application>()
         viewModelScope.launch {
             try {
-                runCatching {
+                val (id, proj) = run {
                     val name = repository.queryDisplayName(uri).lowercase()
                     val bytes = repository.readBytesFromUri(uri)
                     val isFontBinary = name.endsWith(".ttf") || name.endsWith(".otf") || name.endsWith(".woff") || isFontMagic(bytes)
                     if (isFontBinary) {
-                        val fmt = when {
-                            name.endsWith(".otf") -> "otf"
-                            name.endsWith(".woff") -> "woff"
-                            else -> "ttf"
-                        }
-                        val res = FontFluxEngine.importFontBytes(context, bytes)
+                        val fmt = detectFontFormat(name, bytes)
+                        val res = FontFluxEngine.importFontBytes(app, bytes)
                         if (!res.ok) error(res.error.ifBlank { "Font parse failed" })
                         val snapshot = res.payload.ifBlank { res.format }
-                        val proj = FontFluxJsonImporter.toProject(snapshot, fmt)
-                        repository.saveImportedProject(proj)
+                        val parsed = withContext(Dispatchers.Default) {
+                            FontFluxJsonImporter.toProject(snapshot, fmt)
+                        }
+                        repository.saveImportedProject(parsed)
                     } else {
-                        val text = bytes.toString(Charsets.UTF_8)
-                        val proj = com.glyphrstudio.mobile.core.model.Gs2Json.decode(text)
-                        repository.saveImportedProject(proj)
+                        val parsed = withContext(Dispatchers.Default) {
+                            val text = bytes.toString(Charsets.UTF_8)
+                            com.glyphrstudio.mobile.core.model.Gs2Json.decode(text)
+                        }
+                        repository.saveImportedProject(parsed)
                     }
-                }.onSuccess { (id, proj) ->
-                    pathCache.clear()
-                    currentProjectId = id
-                    currentProject = proj
-                    rebuildReverseLinks(proj)
-                    previewTypeface = null
-                    previewTypefaceError = null
-                    revision++
-                    screenStack = listOf(AppScreen.Workspace)
-                    refreshProjects()
-                    val summaryParts = buildList {
-                        add("${proj.totalDrawnGlyphs} glyphs")
-                        if (proj.ligatures.isNotEmpty()) add("${proj.ligatures.size} liga")
-                        if (proj.positionalAlternatives.isNotEmpty()) add("${proj.positionalAlternatives.size} pos")
-                        if (proj.contextualAlternatives.isNotEmpty()) add("${proj.contextualAlternatives.size} calt")
-                        if (proj.components.isNotEmpty()) add("${proj.components.size} comp")
-                        if (proj.kerning.isNotEmpty()) add("${proj.kerning.size} kern")
-                        if (proj.neography.anchors.isNotEmpty()) add("${proj.neography.anchors.values.sumOf { it.size }} anchors")
-                    }
-                    statusBanner = "Imported \"${proj.settings.project.name}\" (${summaryParts.joinToString(" · ")})"
-                }.onFailure {
-                    statusBanner = "Import failed: ${it.message?.take(220)}"
                 }
+                resetProjectSession(id, proj)
+                screenStack = listOf(AppScreen.Workspace)
+                refreshProjects()
+                val summaryParts = buildList {
+                    add("${proj.totalDrawnGlyphs} glyphs")
+                    if (proj.ligatures.isNotEmpty()) add("${proj.ligatures.size} liga")
+                    if (proj.positionalAlternatives.isNotEmpty()) add("${proj.positionalAlternatives.size} pos")
+                    if (proj.contextualAlternatives.isNotEmpty()) add("${proj.contextualAlternatives.size} calt")
+                    if (proj.components.isNotEmpty()) add("${proj.components.size} comp")
+                    if (proj.kerning.isNotEmpty()) add("${proj.kerning.size} kern")
+                    if (proj.neography.anchors.isNotEmpty()) add("${proj.neography.anchors.values.sumOf { it.size }} anchors")
+                }
+                statusBanner = "Imported \"${proj.settings.project.name}\" (${summaryParts.joinToString(" · ")})"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Import failed: ${t.message?.take(220)}"
             } finally {
                 isImporting = false
             }
         }
+    }
+
+    private fun detectFontFormat(lowerName: String, bytes: ByteArray): String = when {
+        lowerName.endsWith(".otf") -> "otf"
+        lowerName.endsWith(".woff") -> "woff"
+        lowerName.endsWith(".ttf") -> "ttf"
+        bytes.size >= 4 && bytes[0] == 'O'.code.toByte() && bytes[1] == 'T'.code.toByte() && bytes[2] == 'T'.code.toByte() && bytes[3] == 'O'.code.toByte() -> "otf"
+        bytes.size >= 4 && bytes[0] == 'w'.code.toByte() && bytes[1] == 'O'.code.toByte() && bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() -> "woff"
+        else -> "ttf"
     }
 
     private fun isFontMagic(bytes: ByteArray): Boolean {
@@ -308,28 +476,39 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             (b0 == 't'.code && b1 == 'r'.code && b2 == 'u'.code && b3 == 'e'.code)
     }
 
-    fun compilePreviewTypeface(context: Context) {
+    fun compilePreviewTypeface(@Suppress("UNUSED_PARAMETER") context: Context) {
         val proj = currentProject ?: return
+        val targetId = currentProjectId ?: return
         if (isCompilingPreview) return
         isCompilingPreview = true
         previewTypefaceError = null
+        val app = getApplication<Application>()
         viewModelScope.launch {
             try {
-                val compiled = Gs2ToFontFlux.compileProject(proj, "ttf")
-                val spec = Gs2ToFontFlux.buildSpecJson(proj, compiled, format = "ttf")
-                val res = FontFluxEngine.compileFontJson(context, spec, format = "ttf")
+                val (compiled, spec) = withContext(Dispatchers.Default) {
+                    val c = Gs2ToFontFlux.compileProject(proj, "ttf")
+                    c to Gs2ToFontFlux.buildSpecJson(proj, c, format = "ttf")
+                }
+                val res = FontFluxEngine.compileFontJson(app, spec, format = "ttf")
+                if (currentProjectId != targetId) return@launch
                 if (!res.ok) {
                     previewTypeface = null
                     previewTypefaceError = res.error.take(240)
                 } else {
                     val file = repository.stagePreviewTtf(FontFluxEngine.decodeBytes(res))
-                    previewTypeface = Typeface.createFromFile(file)
+                    val tf = Typeface.createFromFile(file)
+                    if (currentProjectId != targetId) return@launch
+                    previewTypeface = tf
                     val warn = if (compiled.diagnostics.isNotEmpty()) " · ${compiled.diagnostics.size} warning(s)" else ""
                     statusBanner = "HarfBuzz preview ready (${res.elapsedMs} ms$warn)"
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
-                previewTypeface = null
-                previewTypefaceError = t.message?.take(240) ?: "Failed to load typeface"
+                if (currentProjectId == targetId) {
+                    previewTypeface = null
+                    previewTypefaceError = t.message?.take(240) ?: "Failed to load typeface"
+                }
             } finally {
                 isCompilingPreview = false
             }
@@ -349,9 +528,13 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun ensureGlyphExists(itemId: String): GlyphData? {
         val proj = currentProject ?: return null
+        val canonicalId = if (itemId.startsWith("glyph-")) {
+            parseCodePointToken(itemId.removePrefix("glyph-"))?.let(::canonicalGlyphId) ?: itemId
+        } else itemId
+        proj.getItem(canonicalId)?.let { return it }
         proj.getItem(itemId)?.let { return it }
-        if (itemId.startsWith("glyph-")) {
-            val created = GlyphData(id = itemId, advanceWidth = (proj.settings.font.upm * 0.55))
+        if (canonicalId.startsWith("glyph-")) {
+            val created = GlyphData(id = canonicalId, advanceWidth = proj.settings.font.resolvedDefaultAdvanceWidth())
             updateProject { it.withUpdatedItem(created) }
             return created
         }
@@ -361,11 +544,14 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun createComponent(name: String, initialShapes: List<GlyphShapeData> = emptyList(), advanceWidth: Double? = null): String? {
         val proj = currentProject ?: return null
         val slug = name.trim().lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "part" }
-        val id = "comp-$slug-${System.currentTimeMillis() % 100000}"
+        var id = "comp-$slug-${UUID.randomUUID().toString().take(8)}"
+        while (id in proj.components) {
+            id = "comp-$slug-${UUID.randomUUID().toString().take(8)}"
+        }
         val comp = GlyphData(
             id = id,
             name = name.trim().ifBlank { "Component ${proj.components.size + 1}" },
-            advanceWidth = advanceWidth ?: (proj.settings.font.upm * 0.55),
+            advanceWidth = advanceWidth ?: proj.settings.font.resolvedDefaultAdvanceWidth(),
             shapes = initialShapes
         )
         updateProject { it.withUpdatedItem(comp) }
@@ -487,8 +673,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun commitGlyphChange(itemId: String, updated: GlyphData, pushHistory: Boolean = true) {
         val proj = currentProject ?: return
         val prev = proj.getItem(itemId)
-        if (pushHistory && prev != null) {
-            activeDrawHistory.push(prev)
+        if (pushHistory && prev != null && prev != updated) {
+            historyFor(itemId).push(prev)
+            historyVersion++
         }
         val nextProj = proj.withUpdatedItem(updated)
         if (pushHistory) {
@@ -507,21 +694,67 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun undoActiveGlyph(itemId: String) {
         val proj = currentProject ?: return
         val current = proj.getItem(itemId) ?: return
-        val prev = activeDrawHistory.undo(current) ?: return
+        val prev = historyFor(itemId).undo(current) ?: return
+        if (prev.id != itemId) {
+            historyFor(itemId).clear()
+            historyVersion++
+            return
+        }
         val nextProj = proj.withUpdatedItem(prev)
         rebuildReverseLinks(nextProj)
         invalidateItemAndDependents(itemId)
+        historyVersion++
         updateProject { nextProj }
     }
 
     fun redoActiveGlyph(itemId: String) {
         val proj = currentProject ?: return
         val current = proj.getItem(itemId) ?: return
-        val next = activeDrawHistory.redo(current) ?: return
+        val next = historyFor(itemId).redo(current) ?: return
+        if (next.id != itemId) {
+            historyFor(itemId).clear()
+            historyVersion++
+            return
+        }
         val nextProj = proj.withUpdatedItem(next)
         rebuildReverseLinks(nextProj)
         invalidateItemAndDependents(itemId)
+        historyVersion++
         updateProject { nextProj }
+    }
+
+    fun createPositionalForms(baseCodePoints: List<Int>, positions: List<String> = listOf("initial", "medial", "final", "isolated")): Int {
+        val proj = currentProject ?: return 0
+        var next = proj
+        val createdIds = mutableListOf<String>()
+        for (cp in baseCodePoints.distinct()) {
+            if (cp !in 1..0x10FFFF) continue
+            val hex = "0x${cp.toString(16).uppercase()}"
+            val baseGlyph = next.glyphs["glyph-$hex"]
+            for (position in positions) {
+                val tag = ScriptShaper.normalizeTag(position)
+                val alreadyExists = next.positionalAlternatives.values.any {
+                    val pos = it.positional
+                    pos != null && pos.target == cp && ScriptShaper.normalizeTag(pos.position) == tag
+                }
+                if (alreadyExists) continue
+                val id = "pos-$hex-$tag"
+                val created = GlyphData(
+                    id = id,
+                    advanceWidth = baseGlyph?.advanceWidth ?: next.settings.font.resolvedDefaultAdvanceWidth(),
+                    shapes = baseGlyph?.shapes.orEmpty(),
+                    positional = PositionalRuleData(target = cp, position = position)
+                )
+                next = next.withUpdatedItem(created)
+                createdIds += id
+            }
+        }
+        if (createdIds.isNotEmpty()) {
+            rebuildReverseLinks(next)
+            invalidateItems(createdIds)
+            updateProject { next }
+        }
+        return createdIds.size
     }
 
     fun openOrCreatePositionalForm(baseCodePoint: Int, position: String) {
@@ -534,8 +767,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 ScriptShaper.normalizeTag(pos.position) == tag
         }
         if (existing != null) {
+            if (currentScreen == AppScreen.Draw(existing.id)) return
             screenStack = screenStack.dropLastWhile { it is AppScreen.Draw } + AppScreen.Draw(existing.id)
-            activeDrawHistory.clear()
+            historyVersion++
             return
         }
         val hex = "0x${baseCodePoint.toString(16).uppercase()}"
@@ -543,7 +777,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val baseGlyph = proj.glyphs["glyph-$hex"]
         val created = GlyphData(
             id = id,
-            advanceWidth = baseGlyph?.advanceWidth ?: (proj.settings.font.upm * 0.55),
+            advanceWidth = baseGlyph?.advanceWidth ?: proj.settings.font.resolvedDefaultAdvanceWidth(),
             shapes = baseGlyph?.shapes.orEmpty(),
             positional = PositionalRuleData(target = baseCodePoint, position = position)
         )
@@ -552,8 +786,28 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             rebuildReverseLinks(next)
             next
         }
+        invalidateItemAndDependents(id)
         screenStack = screenStack.dropLastWhile { it is AppScreen.Draw } + AppScreen.Draw(id)
-        activeDrawHistory.clear()
+        historyVersion++
+    }
+
+    /** Sets advance width on all existing glyphs, ligatures, positional, and contextual items (and stores it as default). */
+    fun applyAdvanceWidthToAll(advance: Double) {
+        val proj = currentProject ?: return
+        val clamped = advance.coerceIn(0.0, 65535.0)
+        val count = proj.glyphs.size + proj.ligatures.size + proj.positionalAlternatives.size + proj.contextualAlternatives.size
+        updateProject { cur ->
+            cur.copy(
+                settings = cur.settings.copy(
+                    font = cur.settings.font.copy(defaultAdvanceWidth = clamped.toInt())
+                ),
+                glyphs = cur.glyphs.mapValues { (_, v) -> v.copy(advanceWidth = clamped) },
+                ligatures = cur.ligatures.mapValues { (_, v) -> v.copy(advanceWidth = clamped) },
+                positionalAlternatives = cur.positionalAlternatives.mapValues { (_, v) -> v.copy(advanceWidth = clamped) },
+                contextualAlternatives = cur.contextualAlternatives.mapValues { (_, v) -> v.copy(advanceWidth = clamped) }
+            )
+        }
+        statusBanner = "Set advance width to ${clamped.toInt()} on $count items"
     }
 
     fun addRange(range: CharacterRangeData) {
@@ -618,8 +872,17 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val proj = currentProject ?: return
         if (!dirty) return
         dirty = false
-        viewModelScope.launch {
-            repository.saveProjectAtomic(id, proj)
+        persistScope.launch {
+            try {
+                repository.saveProjectAtomic(id, proj)
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (currentProjectId == id) {
+                        dirty = true
+                        statusBanner = "Save failed: ${t.message?.take(160)}"
+                    }
+                }
+            }
         }
     }
 
@@ -646,16 +909,19 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun exportAndShareFont(context: Context, format: String) {
+    fun exportAndShareFont(@Suppress("UNUSED_PARAMETER") context: Context, format: String) {
         val proj = currentProject ?: return
         if (isExporting) return
         isExporting = true
         statusBanner = "Compiling ${format.uppercase()}..."
+        val app = getApplication<Application>()
         viewModelScope.launch {
             try {
-                val compiled = Gs2ToFontFlux.compileProject(proj, format)
-                val spec = Gs2ToFontFlux.buildSpecJson(proj, compiled, format = format)
-                val res = FontFluxEngine.compileFontJson(context, spec, format = format)
+                val (compiled, spec) = withContext(Dispatchers.Default) {
+                    val c = Gs2ToFontFlux.compileProject(proj, format)
+                    c to Gs2ToFontFlux.buildSpecJson(proj, c, format = format)
+                }
+                val res = FontFluxEngine.compileFontJson(app, spec, format = format)
                 if (!res.ok) {
                     statusBanner = "Export failed: ${res.error.take(220)}"
                 } else {
@@ -670,7 +936,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                             return@launch
                         }
                     }
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
                     val share = Intent(Intent.ACTION_SEND).apply {
                         type = when (format) {
                             "otf" -> "font/otf"
@@ -680,10 +946,17 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    context.startActivity(Intent.createChooser(share, "Export $fileName"))
+                    val chooser = Intent.createChooser(share, "Export $fileName").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    app.startActivity(chooser)
                     val warn = if (compiled.diagnostics.isNotEmpty()) " · ${compiled.diagnostics.size} warning(s)" else ""
                     statusBanner = "Exported $fileName (${bytes.size} bytes · ${res.elapsedMs} ms$warn)"
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Export failed: ${t.message?.take(220)}"
             } finally {
                 isExporting = false
             }
@@ -693,31 +966,44 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun exportGs2ToUri(uri: Uri) {
         val proj = currentProject ?: return
         viewModelScope.launch {
-            val bytes = com.glyphrstudio.mobile.core.model.Gs2Json.encode(proj).toByteArray(Charsets.UTF_8)
-            repository.writeBytesToUri(uri, bytes)
-            statusBanner = "Saved .gs2 project (${bytes.size} bytes)"
+            try {
+                val bytes = withContext(Dispatchers.Default) {
+                    com.glyphrstudio.mobile.core.model.Gs2Json.encode(proj).toByteArray(Charsets.UTF_8)
+                }
+                repository.writeBytesToUri(uri, bytes)
+                statusBanner = "Saved .gs2 project (${bytes.size} bytes)"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Save failed: ${t.message?.take(180)}"
+            }
         }
     }
 
-    fun exportFontToUri(context: Context, uri: Uri, format: String) {
+    fun exportFontToUri(@Suppress("UNUSED_PARAMETER") context: Context, uri: Uri, format: String) {
         val proj = currentProject ?: return
         if (isExporting) return
         isExporting = true
         statusBanner = "Compiling ${format.uppercase()}..."
+        val app = getApplication<Application>()
         viewModelScope.launch {
             try {
-                val compiled = Gs2ToFontFlux.compileProject(proj, format)
-                val spec = Gs2ToFontFlux.buildSpecJson(proj, compiled, format = format)
-                val res = FontFluxEngine.compileFontJson(context, spec, format = format)
+                val (compiled, spec) = withContext(Dispatchers.Default) {
+                    val c = Gs2ToFontFlux.compileProject(proj, format)
+                    c to Gs2ToFontFlux.buildSpecJson(proj, c, format = format)
+                }
+                val res = FontFluxEngine.compileFontJson(app, spec, format = format)
                 if (!res.ok) {
                     statusBanner = "Export failed: ${res.error.take(220)}"
                 } else {
                     val bytes = FontFluxEngine.decodeBytes(res)
                     if (format == "ttf" || format == "otf") {
-                        val tmp = repository.stagePreviewTtf(bytes)
-                        val tfCheck = runCatching { Typeface.createFromFile(tmp) }
-                        if (tfCheck.isFailure) {
-                            statusBanner = "Export failed Typeface check: ${tfCheck.exceptionOrNull()?.message?.take(140)}"
+                        var tfFailure: Throwable? = null
+                        repository.withTempFontFile(format, bytes) { tmp ->
+                            tfFailure = runCatching { Typeface.createFromFile(tmp) }.exceptionOrNull()
+                        }
+                        if (tfFailure != null) {
+                            statusBanner = "Export failed Typeface check: ${tfFailure?.message?.take(140)}"
                             return@launch
                         }
                     }
@@ -725,6 +1011,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     val warn = if (compiled.diagnostics.isNotEmpty()) " · ${compiled.diagnostics.size} warning(s)" else ""
                     statusBanner = "Saved .$format (${bytes.size} bytes · ${res.elapsedMs} ms$warn)"
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                statusBanner = "Export failed: ${t.message?.take(220)}"
             } finally {
                 isExporting = false
             }

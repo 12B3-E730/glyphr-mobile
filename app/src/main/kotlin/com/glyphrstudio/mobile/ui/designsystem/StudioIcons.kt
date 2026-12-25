@@ -858,4 +858,77 @@ object StudioIcons {
             moveTo(5.0f, 18.6f); lineTo(5.0f, 14.4f); lineTo(9.2f, 14.4f)
         }
     }
+
+    /** Compass guide icon. */
+    val Guide: ImageVector by lazy {
+        strokeIcon("Guide", 2.0f) {
+            moveTo(12f, 12f)
+            moveToRelative(-8.8f, 0f)
+            arcToRelative(8.8f, 8.8f, 0f, true, true, 17.6f, 0f)
+            arcToRelative(8.8f, 8.8f, 0f, true, true, -17.6f, 0f)
+            moveTo(16.2f, 7.8f)
+            lineTo(13.6f, 13.6f)
+            lineTo(7.8f, 16.2f)
+            lineTo(10.4f, 10.4f)
+            close()
+        }
+    }
+
+    /** Circle with question mark for contextual guide help actions. */
+    val Help: ImageVector by lazy {
+        buildIcon("Help") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 12f)
+                moveToRelative(-8.8f, 0f)
+                arcToRelative(8.8f, 8.8f, 0f, true, true, 17.6f, 0f)
+                arcToRelative(8.8f, 8.8f, 0f, true, true, -17.6f, 0f)
+                moveTo(9.3f, 9.2f)
+                curveTo(9.3f, 7.5f, 10.6f, 6.4f, 12.1f, 6.4f)
+                curveTo(13.7f, 6.4f, 14.9f, 7.5f, 14.9f, 9.0f)
+                curveTo(14.9f, 10.6f, 13.3f, 11.2f, 12.4f, 12.0f)
+                curveTo(12.1f, 12.3f, 12.0f, 12.8f, 12.0f, 13.6f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 16.9f)
+                moveToRelative(-1.3f, 0f)
+                arcToRelative(1.3f, 1.3f, 0f, true, true, 2.6f, 0f)
+                arcToRelative(1.3f, 1.3f, 0f, true, true, -2.6f, 0f)
+            }
+        }
+    }
+
+    /** Lightbulb outline for collapsible contextual tips. */
+    val Lightbulb: ImageVector by lazy {
+        strokeIcon("Lightbulb", 2.0f) {
+            moveTo(9.2f, 15.8f)
+            curveTo(9.2f, 14.3f, 8.3f, 13.5f, 7.3f, 12.4f)
+            curveTo(6.2f, 11.2f, 5.6f, 9.8f, 5.8f, 8.1f)
+            curveTo(6.2f, 5.2f, 8.8f, 3.0f, 11.8f, 3.0f)
+            curveTo(15.2f, 3.0f, 18.0f, 5.6f, 18.2f, 8.8f)
+            curveTo(18.3f, 10.3f, 17.7f, 11.5f, 16.7f, 12.5f)
+            curveTo(15.7f, 13.5f, 14.8f, 14.3f, 14.8f, 15.8f)
+            close()
+            moveTo(9.4f, 18.5f); horizontalLineTo(14.6f)
+            moveTo(10.5f, 21.0f); horizontalLineTo(13.5f)
+        }
+    }
+
+    /** Circle with checkmark for completed tutorial chapters. */
+    val CheckCircle: ImageVector by lazy {
+        strokeIcon("CheckCircle", 2.1f) {
+            moveTo(12f, 12f)
+            moveToRelative(-8.8f, 0f)
+            arcToRelative(8.8f, 8.8f, 0f, true, true, 17.6f, 0f)
+            arcToRelative(8.8f, 8.8f, 0f, true, true, -17.6f, 0f)
+            moveTo(8.1f, 12.3f)
+            lineTo(10.8f, 15.0f)
+            lineTo(16.1f, 9.2f)
+        }
+    }
 }

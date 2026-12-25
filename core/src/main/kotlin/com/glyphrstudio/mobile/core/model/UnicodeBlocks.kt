@@ -369,23 +369,32 @@ object UnicodeBlocks {
         UnicodeBlockEntry("Seal", 0x3D000, 0x3FC3F, "TIP"),
         UnicodeBlockEntry("Tags", 0xE0000, 0xE007F, "Other"),
         UnicodeBlockEntry("Variation Selectors Supplement", 0xE0100, 0xE01EF, "Other"),
-        UnicodeBlockEntry("Supplementary Private Use Area-A", 0xF0000, 0xFFFFF, "Other"),
-        UnicodeBlockEntry("Supplementary Private Use Area-B", 0x100000, 0x10FFFF, "Other"),
+        UnicodeBlockEntry("Supplementary Private Use Area-A", 0xF0000, 0xFFFFD, "Other"),
+        UnicodeBlockEntry("Supplementary Private Use Area-B", 0x100000, 0x10FFFD, "Other"),
     )
 
     fun search(query: String, onlyPua: Boolean = false): List<UnicodeBlockEntry> {
         val q = query.trim().lowercase()
         val source = if (onlyPua) {
-            (quickPuaBlocks + all).filter { "private use" in it.name.lowercase() || it.plane == "PUA" }
+            (quickPuaBlocks + all).filter {
+                val n = it.name.lowercase()
+                ("private use" in n || it.plane == "PUA") && "surrogate" !in n
+            }
         } else {
             quickPuaBlocks + all
         }
         if (q.isEmpty()) return source
-        val qCp = parseCodePointToken(query.trim())
+        val trimmed = query.trim()
+        val qCp = parseCodePointToken(trimmed)
+        val qHex = trimmed.removePrefix("0x").removePrefix("0X").removePrefix("U+").removePrefix("u+")
+            .takeIf { it.isNotEmpty() && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' } }
+            ?.toIntOrNull(16)
+            ?.takeIf { it in 0..0x10FFFF }
         return source.filter { b ->
             b.name.lowercase().contains(q) ||
                 b.hexRange.lowercase().contains(q) ||
-                (qCp != null && qCp in b.begin..b.end)
+                (qCp != null && qCp in b.begin..b.end) ||
+                (qHex != null && qHex in b.begin..b.end)
         }
     }
 }

@@ -9,6 +9,7 @@ import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
 import com.glyphrstudio.mobile.core.model.PathData
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class CachedGlyphGeometry(
     val path: Path,
@@ -16,36 +17,47 @@ data class CachedGlyphGeometry(
 )
 
 /**
- * O(1) LRU Compose Path cache keyed by (glyphKey, itemVersion) so LazyVerticalGrid
- * scrolls 6,400+ PUA glyphs cleanly and dragging a single glyph NEVER snapshots the cache
- * or evicts unaffected thumbnails!
+ * O(1) LRU Compose Path cache keyed by (epoch, glyphKey, itemVersion, hasProject) so
+ * LazyVerticalGrid scrolls cleanly and dragging a single glyph never evicts unaffected thumbnails.
  */
 class GlyphPathCache(maxEntries: Int = 1024) {
-    private val cache = LruCache<Pair<String, Long>, CachedGlyphGeometry>(maxEntries)
+    private data class CacheKey(
+        val epoch: Long,
+        val glyphKey: String,
+        val version: Long,
+        val resolved: Boolean
+    )
+
+    private val cache = LruCache<CacheKey, CachedGlyphGeometry>(maxEntries)
     private val itemVersions = ConcurrentHashMap<String, Long>()
+    private val epoch = AtomicLong(0L)
 
     fun get(glyphKey: String, @Suppress("UNUSED_PARAMETER") revision: Long, glyph: GlyphData, project: GlyphrProject? = null): CachedGlyphGeometry {
+        val currentEpoch = epoch.get()
         val ver = itemVersions[glyphKey] ?: 0L
-        val key = glyphKey to ver
+        val key = CacheKey(currentEpoch, glyphKey, ver, project != null)
         cache.get(key)?.let { return it }
         val built = buildGeometry(glyph, project)
-        cache.put(key, built)
+        if (epoch.get() == currentEpoch && (itemVersions[glyphKey] ?: 0L) == ver) {
+            cache.put(key, built)
+        }
         return built
     }
 
-    /** O(1) invalidation — bumps only this glyph's version counter (never clones cache!). */
+    /** O(1) invalidation — bumps only this glyph's version counter atomically. */
     fun invalidate(glyphKey: String) {
-        itemVersions[glyphKey] = (itemVersions[glyphKey] ?: 0L) + 1L
+        itemVersions.merge(glyphKey, 1L, Long::plus)
     }
 
     /** Invalidates a glyph and every dependent glyph/component/alternate that links to it. */
     fun invalidateAll(glyphKeys: Iterable<String>) {
         for (k in glyphKeys) {
-            itemVersions[k] = (itemVersions[k] ?: 0L) + 1L
+            itemVersions.merge(k, 1L, Long::plus)
         }
     }
 
     fun clear() {
+        epoch.incrementAndGet()
         itemVersions.clear()
         cache.evictAll()
     }

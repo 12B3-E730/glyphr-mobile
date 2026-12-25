@@ -109,11 +109,34 @@ object BezierMath {
             val p1 = Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord))
             val p2 = Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord))
             val p3 = Vec2(b.p.coord.x, b.p.coord.y)
-            // 4 interior samples give accurate curve bounds at 4× the speed for grid thumbnails
-            for (s in 1..4) {
-                val pt = evalCubic(p0, p1, p2, p3, s / 5.0)
-                include(pt.x, pt.y)
+            // Exact analytical cubic extrema for each axis: B'(t) = 3(a*t^2 + 2b*t + c) = 0
+            fun includeExtrema(v0: Double, v1: Double, v2: Double, v3: Double) {
+                val cA = -v0 + 3.0 * v1 - 3.0 * v2 + v3
+                val cB = 2.0 * (v0 - 2.0 * v1 + v2)
+                val cC = v1 - v0
+                val ts = mutableListOf<Double>()
+                if (abs(cA) < 1e-12) {
+                    if (abs(cB) > 1e-12) {
+                        val t = -cC / cB
+                        if (t > 0.0 && t < 1.0) ts.add(t)
+                    }
+                } else {
+                    val disc = cB * cB - 4.0 * cA * cC
+                    if (disc >= 0.0) {
+                        val s = sqrt(disc)
+                        val t1 = (-cB + s) / (2.0 * cA)
+                        val t2 = (-cB - s) / (2.0 * cA)
+                        if (t1 > 0.0 && t1 < 1.0) ts.add(t1)
+                        if (t2 > 0.0 && t2 < 1.0) ts.add(t2)
+                    }
+                }
+                for (t in ts) {
+                    val pt = evalCubic(p0, p1, p2, p3, t)
+                    include(pt.x, pt.y)
+                }
             }
+            includeExtrema(p0.x, p1.x, p2.x, p3.x)
+            includeExtrema(p0.y, p1.y, p2.y, p3.y)
         }
         return BoundingBox(minX, minY, maxX, maxY)
     }
@@ -206,8 +229,11 @@ object BezierMath {
      * Simplifies a freehand polyline into a smooth closed or open PathData (Ramer-Douglas-Peucker
      * + gentle tangent handles). Ideal for finger/stylus calligraphy sketching.
      */
-    fun simplifyStroke(points: List<Vec2>, epsilon: Double = 14.0): List<Vec2> {
-        if (points.size <= 2) return points
+    fun simplifyStroke(points: List<Vec2>, epsilon: Double = 14.0): List<Vec2> =
+        simplifyStrokeIndices(points, epsilon).map { points[it] }
+
+    fun simplifyStrokeIndices(points: List<Vec2>, epsilon: Double = 14.0): List<Int> {
+        if (points.size <= 2) return points.indices.toList()
         val keep = BooleanArray(points.size)
         keep[0] = true
         keep[points.lastIndex] = true
@@ -238,7 +264,7 @@ object BezierMath {
         }
 
         rdp(0, points.lastIndex)
-        return points.filterIndexed { i, _ -> keep[i] }
+        return points.indices.filter { keep[it] }
     }
 
     fun strokeToRibbonPath(
@@ -247,14 +273,15 @@ object BezierMath {
         nibAngleRad: Double = Math.toRadians(35.0),
         name: String = "Brush Stroke"
     ): PathData? {
-        val simple = simplifyStroke(samples, epsilon = 10.0)
-        if (simple.size < 2) return null
+        val keptIndices = simplifyStrokeIndices(samples, epsilon = 10.0)
+        if (keptIndices.size < 2) return null
         val nx = kotlin.math.cos(nibAngleRad)
         val ny = kotlin.math.sin(nibAngleRad)
         val leftSide = mutableListOf<Vec2>()
         val rightSide = mutableListOf<Vec2>()
-        simple.forEachIndexed { i, pt ->
-            val hw = halfWidths.getOrElse(i.coerceAtMost(halfWidths.lastIndex)) { 28.0 }
+        for (origIdx in keptIndices) {
+            val pt = samples[origIdx]
+            val hw = if (halfWidths.isNotEmpty()) halfWidths[origIdx.coerceAtMost(halfWidths.lastIndex)] else 28.0
             leftSide.add(Vec2(pt.x + nx * hw, pt.y + ny * hw))
             rightSide.add(Vec2(pt.x - nx * hw, pt.y - ny * hw))
         }
@@ -297,7 +324,7 @@ object HitTesting {
         var best: ControlPointHit? = null
 
         glyph.shapes.forEachIndexed { sIdx, shape ->
-            if (shape is PathData) {
+            if (shape is PathData && shape.visible && !shape.locked) {
                 shape.pathPoints.forEachIndexed { pIdx, pt ->
                     val anchor = Vec2(pt.p.coord.x, pt.p.coord.y)
                     val dp = anchor.distanceTo(fontPoint)
@@ -393,30 +420,31 @@ object ShapeOps {
         val ky = ry * k
         return PathData(
             name = name,
+            // CCW (+1) in font space (top -> left -> bottom -> right) to match makeRectangle
             pathPoints = listOf(
                 PathPointData(
                     type = "symmetric",
                     p = ControlPointData(CoordData(cx, cy + ry), use = true),
-                    h1 = ControlPointData(CoordData(cx - kx, cy + ry), use = true),
-                    h2 = ControlPointData(CoordData(cx + kx, cy + ry), use = true)
-                ),
-                PathPointData(
-                    type = "symmetric",
-                    p = ControlPointData(CoordData(cx + rx, cy), use = true),
-                    h1 = ControlPointData(CoordData(cx + rx, cy + ky), use = true),
-                    h2 = ControlPointData(CoordData(cx + rx, cy - ky), use = true)
-                ),
-                PathPointData(
-                    type = "symmetric",
-                    p = ControlPointData(CoordData(cx, cy - ry), use = true),
-                    h1 = ControlPointData(CoordData(cx + kx, cy - ry), use = true),
-                    h2 = ControlPointData(CoordData(cx - kx, cy - ry), use = true)
+                    h1 = ControlPointData(CoordData(cx + kx, cy + ry), use = true),
+                    h2 = ControlPointData(CoordData(cx - kx, cy + ry), use = true)
                 ),
                 PathPointData(
                     type = "symmetric",
                     p = ControlPointData(CoordData(cx - rx, cy), use = true),
-                    h1 = ControlPointData(CoordData(cx - rx, cy - ky), use = true),
-                    h2 = ControlPointData(CoordData(cx - rx, cy + ky), use = true)
+                    h1 = ControlPointData(CoordData(cx - rx, cy + ky), use = true),
+                    h2 = ControlPointData(CoordData(cx - rx, cy - ky), use = true)
+                ),
+                PathPointData(
+                    type = "symmetric",
+                    p = ControlPointData(CoordData(cx, cy - ry), use = true),
+                    h1 = ControlPointData(CoordData(cx - kx, cy - ry), use = true),
+                    h2 = ControlPointData(CoordData(cx + kx, cy - ry), use = true)
+                ),
+                PathPointData(
+                    type = "symmetric",
+                    p = ControlPointData(CoordData(cx + rx, cy), use = true),
+                    h1 = ControlPointData(CoordData(cx + rx, cy - ky), use = true),
+                    h2 = ControlPointData(CoordData(cx + rx, cy + ky), use = true)
                 )
             )
         )
@@ -435,7 +463,7 @@ object ShapeOps {
     fun flipHorizontal(path: PathData): PathData {
         val b = BezierMath.pathBounds(path) ?: return path
         val cx = b.centerX
-        return path.copy(
+        val mirrored = path.copy(
             pathPoints = path.pathPoints.map { pt ->
                 pt.copy(
                     p = pt.p.copy(coord = CoordData(2 * cx - pt.p.coord.x, pt.p.coord.y)),
@@ -444,12 +472,13 @@ object ShapeOps {
                 )
             }
         )
+        return reverseWinding(mirrored)
     }
 
     fun flipVertical(path: PathData): PathData {
         val b = BezierMath.pathBounds(path) ?: return path
         val cy = b.centerY
-        return path.copy(
+        val mirrored = path.copy(
             pathPoints = path.pathPoints.map { pt ->
                 pt.copy(
                     p = pt.p.copy(coord = CoordData(pt.p.coord.x, 2 * cy - pt.p.coord.y)),
@@ -458,6 +487,7 @@ object ShapeOps {
                 )
             }
         )
+        return reverseWinding(mirrored)
     }
 
     /**
@@ -509,7 +539,7 @@ object ShapeOps {
                 val pi = poly[i]
                 val pj = poly[j]
                 if (((pi.y > pt.y) != (pj.y > pt.y)) &&
-                    (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / ((pj.y - pi.y).takeIf { abs(it) > 1e-12 } ?: 1e-12) + pi.x)
+                    (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x)
                 ) {
                     inside = !inside
                 }
@@ -524,14 +554,22 @@ object ShapeOps {
             if (poly.size < 3 || box == null) return@mapIndexed path
             val area = signedArea(poly)
             if (abs(area) < 1e-3) return@mapIndexed path
-            val sample = poly[0]
+            // Vote across up to 3 distributed edge midpoints so touching vertices don't skew depth
+            val samples = listOf(0, poly.size / 3, (poly.size * 2) / 3).distinct().map { i ->
+                val a = poly[i]
+                val b = poly[(i + 1) % poly.size]
+                Vec2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+            }
             var depth = 0
             for (j in paths.indices) {
                 if (j == idx) continue
                 val ob = boxes[j] ?: continue
                 if (ob.width * ob.height < box.width * box.height) continue
-                if (!ob.contains(sample)) continue
-                if (pointInPoly(sample, polys[j])) depth++
+                var hits = 0
+                for (sample in samples) {
+                    if (ob.contains(sample) && pointInPoly(sample, polys[j])) hits++
+                }
+                if (hits * 2 > samples.size) depth++
             }
             val desiredSign = if (depth % 2 == 0) targetOuterSign else -targetOuterSign
             val curSign = if (area > 0) 1 else -1
@@ -574,8 +612,9 @@ object ShapeOps {
             anchorX + (coord.x - anchorX) * sx,
             anchorY + (coord.y - anchorY) * sy
         )
+        val shouldReverse = sx * sy < 0.0
         return paths.map { path ->
-            path.copy(
+            val scaled = path.copy(
                 pathPoints = path.pathPoints.map { pt ->
                     pt.copy(
                         p = pt.p.copy(coord = sc(pt.p.coord)),
@@ -584,6 +623,7 @@ object ShapeOps {
                     )
                 }
             )
+            if (shouldReverse) reverseWinding(scaled) else scaled
         }
     }
 
@@ -737,13 +777,11 @@ object ShapeOps {
 
         val compBounds = BezierMath.pathsBounds(refitPaths) ?: return refitPaths
         val shiftX = when (anchor) {
-            ScaleAnchor.ORIGIN -> 0.0
-            ScaleAnchor.BASELINE, ScaleAnchor.CENTER -> targetScaledBounds.centerX - compBounds.centerX
+            ScaleAnchor.ORIGIN, ScaleAnchor.BASELINE, ScaleAnchor.CENTER -> targetScaledBounds.centerX - compBounds.centerX
         }
         val shiftY = when (anchor) {
-            ScaleAnchor.ORIGIN -> 0.0
+            ScaleAnchor.ORIGIN, ScaleAnchor.CENTER -> targetScaledBounds.centerY - compBounds.centerY
             ScaleAnchor.BASELINE -> targetScaledBounds.minY - compBounds.minY
-            ScaleAnchor.CENTER -> targetScaledBounds.centerY - compBounds.centerY
         }
         return if (abs(shiftX) < 1e-4 && abs(shiftY) < 1e-4) refitPaths
         else refitPaths.map { translate(it, shiftX, shiftY) }
@@ -1014,20 +1052,34 @@ object ShapeOps {
         return when (newType) {
             "corner" -> point.copy(type = "corner")
             "flat" -> {
-                val h1Vec = if (point.h1.use) Vec2(point.h1.coord.x, point.h1.coord.y) - anchor else Vec2(-defaultHandleLen, 0.0)
-                val h2Len = if (point.h2.use) (Vec2(point.h2.coord.x, point.h2.coord.y) - anchor).let { hypot(it.x, it.y) } else defaultHandleLen
-                val len1 = max(1e-6, hypot(h1Vec.x, h1Vec.y))
-                val dir = Vec2(h1Vec.x / len1, h1Vec.y / len1)
+                val rawH1 = if (point.h1.use) Vec2(point.h1.coord.x, point.h1.coord.y) - anchor else null
+                val rawH2 = if (point.h2.use) Vec2(point.h2.coord.x, point.h2.coord.y) - anchor else null
+                val dirVec = when {
+                    rawH1 != null && hypot(rawH1.x, rawH1.y) > 1e-6 -> rawH1
+                    rawH2 != null && hypot(rawH2.x, rawH2.y) > 1e-6 -> Vec2(-rawH2.x, -rawH2.y)
+                    else -> Vec2(-defaultHandleLen, 0.0)
+                }
+                val dLen = hypot(dirVec.x, dirVec.y)
+                val dir = Vec2(dirVec.x / dLen, dirVec.y / dLen)
+                val len1 = max(10.0, if (rawH1 != null && hypot(rawH1.x, rawH1.y) > 1e-6) hypot(rawH1.x, rawH1.y) else defaultHandleLen)
+                val h2Len = max(10.0, if (rawH2 != null && hypot(rawH2.x, rawH2.y) > 1e-6) hypot(rawH2.x, rawH2.y) else defaultHandleLen)
                 point.copy(
                     type = "flat",
                     h1 = point.h1.copy(coord = (anchor + dir * len1).toCoord(), use = true),
-                    h2 = point.h2.copy(coord = (anchor - dir * max(10.0, h2Len)).toCoord(), use = true)
+                    h2 = point.h2.copy(coord = (anchor - dir * h2Len).toCoord(), use = true)
                 )
             }
             "symmetric" -> {
-                val h1Vec = if (point.h1.use) Vec2(point.h1.coord.x, point.h1.coord.y) - anchor else Vec2(-defaultHandleLen, 0.0)
-                val len = max(10.0, sqrt(h1Vec.x * h1Vec.x + h1Vec.y * h1Vec.y))
-                val dir = Vec2(h1Vec.x / max(1e-6, len), h1Vec.y / max(1e-6, len))
+                val rawH1 = if (point.h1.use) Vec2(point.h1.coord.x, point.h1.coord.y) - anchor else null
+                val rawH2 = if (point.h2.use) Vec2(point.h2.coord.x, point.h2.coord.y) - anchor else null
+                val dirVec = when {
+                    rawH1 != null && hypot(rawH1.x, rawH1.y) > 1e-6 -> rawH1
+                    rawH2 != null && hypot(rawH2.x, rawH2.y) > 1e-6 -> Vec2(-rawH2.x, -rawH2.y)
+                    else -> Vec2(-defaultHandleLen, 0.0)
+                }
+                val dLen = hypot(dirVec.x, dirVec.y)
+                val len = max(10.0, dLen)
+                val dir = Vec2(dirVec.x / dLen, dirVec.y / dLen)
                 point.copy(
                     type = "symmetric",
                     h1 = point.h1.copy(coord = (anchor + dir * len).toCoord(), use = true),
@@ -1162,6 +1214,9 @@ object ShapeResolver {
                     )
                 }
             }
+        }
+        if (shape.isFlippedEW xor shape.isFlippedNS) {
+            linked = linked.map(ShapeOps::reverseWinding)
         }
         if (abs(shape.scaleX - 1.0) > 1e-5 || abs(shape.scaleY - 1.0) > 1e-5) {
             linked = ShapeOps.scalePaths(

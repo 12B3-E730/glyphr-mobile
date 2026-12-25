@@ -29,7 +29,7 @@ enum class StudioThemeMode {
 }
 
 /**
- * Semantic tonal containers for distinguishing neography item types without harsh 1px borders.
+ * Semantic tonal containers for distinguishing OpenType item types without harsh 1px borders.
  */
 data class SemanticGlyphColors(
     val positionalContainer: Color,
@@ -67,7 +67,7 @@ private val DarkSemanticGlyphColors = SemanticGlyphColors(
 val LocalSemanticGlyphColors = staticCompositionLocalOf { LightSemanticGlyphColors }
 
 private val CobaltLight = lightColorScheme(
-    primary = Color(0xFF2563EB),
+    primary = Color(0xFF1D4ED8),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFDCE7FF),
     onPrimaryContainer = Color(0xFF0B2559),
@@ -113,7 +113,7 @@ private val CobaltDark = darkColorScheme(
 )
 
 private val InkPaperLight = lightColorScheme(
-    primary = Color(0xFFB53B24),
+    primary = Color(0xFF9E301B),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFFFDAD2),
     onPrimaryContainer = Color(0xFF3E0902),
@@ -132,6 +132,28 @@ private val InkPaperLight = lightColorScheme(
     surfaceContainer = Color(0xFFEBE4D7),
     surfaceContainerHigh = Color(0xFFE3DBCC),
     surfaceContainerHighest = Color(0xFFDAD1C0)
+)
+
+private val InkPaperDark = darkColorScheme(
+    primary = Color(0xFFFFB4A3),
+    onPrimary = Color(0xFF561E11),
+    primaryContainer = Color(0xFF7D2D1C),
+    onPrimaryContainer = Color(0xFFFFDAD2),
+    secondary = Color(0xFFD6C9B8),
+    secondaryContainer = Color(0xFF3E372E),
+    onSecondaryContainer = Color(0xFFEDE2D3),
+    tertiary = Color(0xFF83D5C5),
+    tertiaryContainer = Color(0xFF1E5046),
+    onTertiaryContainer = Color(0xFFCDECE4),
+    background = Color(0xFF16130F),
+    onBackground = Color(0xFFEDE4D7),
+    surface = Color(0xFF16130F),
+    onSurface = Color(0xFFEDE4D7),
+    surfaceContainerLowest = Color(0xFF100D0A),
+    surfaceContainerLow = Color(0xFF1C1813),
+    surfaceContainer = Color(0xFF221E18),
+    surfaceContainerHigh = Color(0xFF2C2720),
+    surfaceContainerHighest = Color(0xFF373128)
 )
 
 private val OledSlateDark = CobaltDark.copy(
@@ -209,13 +231,25 @@ fun GlyphrStudioTheme(
             }
         }
         StudioThemeMode.COBALT -> if (darkTheme) CobaltDark else CobaltLight
-        StudioThemeMode.INK_PAPER -> if (darkTheme) CobaltDark else InkPaperLight
+        StudioThemeMode.INK_PAPER -> if (darkTheme) InkPaperDark else InkPaperLight
         StudioThemeMode.OLED_SLATE -> OledSlateDark
     }
-    val semantics = if (darkTheme || mode == StudioThemeMode.OLED_SLATE) {
+    val effectiveDark = darkTheme || mode == StudioThemeMode.OLED_SLATE
+    val semantics = if (effectiveDark) {
         DarkSemanticGlyphColors
     } else {
         LightSemanticGlyphColors
+    }
+    val view = androidx.compose.ui.platform.LocalView.current
+    if (!view.isInEditMode) {
+        androidx.compose.runtime.SideEffect {
+            val window = (view.context as? android.app.Activity)?.window
+            if (window != null) {
+                val ctrl = androidx.core.view.WindowCompat.getInsetsController(window, view)
+                ctrl.isAppearanceLightStatusBars = !effectiveDark
+                ctrl.isAppearanceLightNavigationBars = !effectiveDark
+            }
+        }
     }
 
     CompositionLocalProvider(LocalSemanticGlyphColors provides semantics) {

@@ -180,7 +180,7 @@ object FontFluxJsonImporter {
                 shapes = targetGlyph?.shapes.orEmpty(),
                 gsub = compCps
             )
-            if (targetGlyph != null) gidToItemId[targetGlyph.index] = id
+            if (targetGlyph != null && targetGlyph.unicodes.isEmpty()) gidToItemId[targetGlyph.index] = id
             ligatureFeatures[id] = feature
         }
 
@@ -200,7 +200,7 @@ object FontFluxJsonImporter {
                 shapes = targetGlyph?.shapes.orEmpty(),
                 positional = PositionalRuleData(target = targetCp, position = position)
             )
-            if (targetGlyph != null) gidToItemId[targetGlyph.index] = id
+            if (targetGlyph != null && targetGlyph.unicodes.isEmpty()) gidToItemId[targetGlyph.index] = id
         }
 
         fun addContextualRule(
@@ -232,7 +232,7 @@ object FontFluxJsonImporter {
                     lookaheadPattern = lookaheadPattern
                 )
             )
-            if (targetGlyph != null) gidToItemId[targetGlyph.index] = id
+            if (targetGlyph != null && targetGlyph.unicodes.isEmpty()) gidToItemId[targetGlyph.index] = id
             caltOrder += id
         }
 
@@ -362,6 +362,8 @@ object FontFluxJsonImporter {
                                     }
                                 }
                                 "ligature" -> {
+                                    // Do not promote contextual ligatures to unconditional global ligatures (drops backtrack/lookahead).
+                                    if (bSlots.isNotEmpty() || lSlots.isNotEmpty()) continue
                                     val comps = (sub["components"] as? JsonArray)
                                         ?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
                                     val ligName = sub["ligature"]?.jsonPrimitive?.contentOrNull ?: continue
@@ -403,7 +405,7 @@ object FontFluxJsonImporter {
 
         fun addKernGroup(leftTokens: List<String>, rightTokens: List<String>, value: Double, featureTag: String = "kern") {
             if (leftTokens.isEmpty() || rightTokens.isEmpty() || abs(value) < 0.5) return
-            val key = Triple(leftTokens, rightTokens, value.toInt())
+            val key = Triple(leftTokens, rightTokens, kotlin.math.round(value * 100.0).toInt())
             if (!seenKernKeys.add(key)) return
             kerningMap["kern-${kerningMap.size}"] = KernGroupData(
                 leftGroup = leftTokens,
@@ -429,28 +431,30 @@ object FontFluxJsonImporter {
             val kcObj = kcEl as? JsonObject ?: return@forEachIndexed
             val leftObj = kcObj["leftClasses"] as? JsonObject
             val rightObj = kcObj["rightClasses"] as? JsonObject
-            val localClassMap = mutableMapOf<String, String>()
+            val localLeftMap = mutableMapOf<String, String>()
+            val localRightMap = mutableMapOf<String, String>()
 
-            fun registerClasses(obj: JsonObject?) {
+            fun registerClasses(obj: JsonObject?, target: MutableMap<String, String>) {
                 if (obj == null) return
                 for ((rawName, membersEl) in obj) {
+                    val cleanName = rawName.removePrefix("@")
                     val members = (membersEl as? JsonArray)
                         ?.mapNotNull { it.jsonPrimitive.contentOrNull?.let(nameToCodePoint::get) }
                         ?.distinct()
                         .orEmpty()
                     if (members.isEmpty()) continue
-                    val classKey = if (rawName !in classesMap) rawName else "${rawName}_t$tableIdx"
+                    val classKey = if (cleanName !in classesMap) cleanName else "${cleanName}_t$tableIdx"
                     classesMap[classKey] = members
-                    localClassMap[rawName] = "@$classKey"
+                    target[cleanName] = "@$classKey"
                 }
             }
-            registerClasses(leftObj)
-            registerClasses(rightObj)
+            registerClasses(leftObj, localLeftMap)
+            registerClasses(rightObj, localRightMap)
 
-            fun resolveKernToken(tok: String): List<String> =
+            fun resolveKernToken(tok: String, map: Map<String, String>): List<String> =
                 if (tok.startsWith("@")) {
                     val clsName = tok.removePrefix("@")
-                    localClassMap[clsName]?.let(::listOf).orEmpty()
+                    map[clsName]?.let(::listOf).orEmpty()
                 } else {
                     nameToCodePoint[tok]?.let { listOf(hexToken(it)) }.orEmpty()
                 }
@@ -461,7 +465,7 @@ object FontFluxJsonImporter {
                 val leftTok = pObj["left"]?.jsonPrimitive?.contentOrNull ?: continue
                 val rightTok = pObj["right"]?.jsonPrimitive?.contentOrNull ?: continue
                 val value = pObj["value"]?.jsonPrimitive?.doubleOrNull ?: continue
-                addKernGroup(resolveKernToken(leftTok), resolveKernToken(rightTok), value)
+                addKernGroup(resolveKernToken(leftTok, localLeftMap), resolveKernToken(rightTok, localRightMap), value)
             }
         }
 
@@ -556,7 +560,11 @@ object FontFluxJsonImporter {
                         val r = rEl as? JsonObject ?: continue
                         val start = r["startGlyphID"]?.jsonPrimitive?.intOrNull ?: continue
                         val end = r["endGlyphID"]?.jsonPrimitive?.intOrNull ?: continue
-                        for (g in start..end) add(g)
+                        val safeStart = start.coerceAtLeast(0)
+                        val safeEnd = end.coerceAtMost(65535)
+                        if (safeStart <= safeEnd) {
+                            for (g in safeStart..safeEnd) add(g)
+                        }
                     }
                 }
             }
@@ -579,6 +587,7 @@ object FontFluxJsonImporter {
         hexToken: (Int) -> String
     ) {
         val lookupsArr = ((gposObj["lookupList"] as? JsonObject)?.get("lookups") as? JsonArray) ?: return
+        val parsedByGid = parsedGlyphs.associateBy { it.index }
         val featureRecords = ((gposObj["featureList"] as? JsonObject)?.get("featureRecords") as? JsonArray).orEmpty()
         val lookupToFeat = mutableMapOf<Int, String>()
         for (frEl in featureRecords) {
@@ -593,7 +602,7 @@ object FontFluxJsonImporter {
 
         fun applyNegativeAdvance(gid: Int, xAdv: Double) {
             if (xAdv >= 0.0) return
-            val pg = parsedGlyphs.firstOrNull { it.index == gid } ?: return
+            val pg = parsedByGid[gid] ?: return
             if (pg.advanceWidth != 0.0) return
             val itemId = gidToItemId[gid] ?: return
             when {
@@ -606,7 +615,7 @@ object FontFluxJsonImporter {
         }
 
         fun gidToToken(gid: Int): String? {
-            val pg = parsedGlyphs.firstOrNull { it.index == gid } ?: return null
+            val pg = parsedByGid[gid] ?: return null
             val cp = pg.unicodes.firstOrNull()
             return if (cp != null && cp > 0) hexToken(cp) else pg.name.takeIf { it.isNotBlank() }
         }
@@ -651,17 +660,19 @@ object FontFluxJsonImporter {
                                 val rObj = rEl as? JsonObject ?: continue
                                 val secondGid = rObj["secondGlyph"]?.jsonPrimitive?.intOrNull ?: continue
                                 val rTok = gidToToken(secondGid) ?: continue
-                                val v1 = rObj["value1"] as? JsonObject ?: continue
-                                val xAdv = v1["xAdvance"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-                                if (abs(xAdv) < 0.5) continue
-                                val key = Triple(listOf(lTok), listOf(rTok), xAdv.toInt())
+                                val v1 = rObj["value1"] as? JsonObject
+                                val xAdv = v1?.get("xAdvance")?.jsonPrimitive?.doubleOrNull ?: 0.0
+                                val dx = v1?.get("xPlacement")?.jsonPrimitive?.doubleOrNull ?: 0.0
+                                val dy = v1?.get("yPlacement")?.jsonPrimitive?.doubleOrNull ?: 0.0
+                                if (abs(xAdv) < 0.5 && abs(dx) < 0.5 && abs(dy) < 0.5) continue
+                                val key = Triple(listOf(lTok), listOf(rTok), kotlin.math.round(xAdv * 100.0).toInt())
                                 if (seenKernKeys.add(key)) {
                                     kerningMap["kern-${kerningMap.size}"] = KernGroupData(
                                         leftGroup = listOf(lTok),
                                         rightGroup = listOf(rTok),
                                         value = xAdv,
-                                        deltaX = v1["xPlacement"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                                        deltaY = v1["yPlacement"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                                        deltaX = dx,
+                                        deltaY = dy,
                                         featureTag = featTag.takeIf { it in setOf("kern", "vkrn", "dist") } ?: "kern"
                                     )
                                 }
@@ -693,10 +704,10 @@ object FontFluxJsonImporter {
                         val baseArr = st["baseArray"] as? JsonArray ?: continue
                         val markCount = st["markClassCount"]?.jsonPrimitive?.intOrNull ?: 1
                         val clsNames = (0 until markCount).map { idx ->
-                            when (idx) {
-                                0 -> "top"
-                                1 -> "bottom"
-                                else -> "a$idx"
+                            when {
+                                lIdx == 0 && idx == 0 -> "top"
+                                lIdx == 0 && idx == 1 -> "bottom"
+                                else -> "l${lIdx}_a$idx"
                             }
                         }
                         markCov.forEachIndexed { i, gid ->
@@ -706,7 +717,7 @@ object FontFluxJsonImporter {
                             val ma = mRec["markAnchor"] as? JsonObject ?: return@forEachIndexed
                             val x = ma["xCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
                             val y = ma["yCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
-                            val nm = "_${clsNames.getOrElse(cls) { "a$cls" }}"
+                            val nm = "_${clsNames.getOrElse(cls) { "l${lIdx}_a$cls" }}"
                             anchorsMap.getOrPut(itemId) { mutableListOf() }.add(GlyphAnchorData(nm, x, y, "mark"))
                         }
                         baseCov.forEachIndexed { i, gid ->
@@ -716,7 +727,36 @@ object FontFluxJsonImporter {
                                 val ba = baEl as? JsonObject ?: return@forEachIndexed
                                 val x = ba["xCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
                                 val y = ba["yCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
-                                val nm = clsNames.getOrElse(cls) { "a$cls" }
+                                val nm = clsNames.getOrElse(cls) { "l${lIdx}_a$cls" }
+                                anchorsMap.getOrPut(itemId) { mutableListOf() }.add(GlyphAnchorData(nm, x, y, "base"))
+                            }
+                        }
+                    }
+                    6 -> { // MarkMarkPos (mkmk)
+                        val m1Cov = extractCoverageGids(st["mark1Coverage"] as? JsonObject)
+                        val m2Cov = extractCoverageGids(st["mark2Coverage"] as? JsonObject)
+                        val m1Arr = st["mark1Array"] as? JsonArray ?: continue
+                        val m2Arr = st["mark2Array"] as? JsonArray ?: continue
+                        val markCount = st["markClassCount"]?.jsonPrimitive?.intOrNull ?: 1
+                        val clsNames = (0 until markCount).map { idx -> "mkmk_${lIdx}_$idx" }
+                        m1Cov.forEachIndexed { i, gid ->
+                            val itemId = gidToItemId[gid] ?: return@forEachIndexed
+                            val mRec = m1Arr.getOrNull(i) as? JsonObject ?: return@forEachIndexed
+                            val cls = mRec["markClass"]?.jsonPrimitive?.intOrNull ?: 0
+                            val ma = mRec["markAnchor"] as? JsonObject ?: return@forEachIndexed
+                            val x = ma["xCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
+                            val y = ma["yCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
+                            val nm = "_${clsNames.getOrElse(cls) { "mkmk_${lIdx}_$cls" }}"
+                            anchorsMap.getOrPut(itemId) { mutableListOf() }.add(GlyphAnchorData(nm, x, y, "mark"))
+                        }
+                        m2Cov.forEachIndexed { i, gid ->
+                            val itemId = gidToItemId[gid] ?: return@forEachIndexed
+                            val row = m2Arr.getOrNull(i) as? JsonArray ?: return@forEachIndexed
+                            row.forEachIndexed { cls, maEl ->
+                                val ma = maEl as? JsonObject ?: return@forEachIndexed
+                                val x = ma["xCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
+                                val y = ma["yCoordinate"]?.jsonPrimitive?.doubleOrNull ?: return@forEachIndexed
+                                val nm = clsNames.getOrElse(cls) { "mkmk_${lIdx}_$cls" }
                                 anchorsMap.getOrPut(itemId) { mutableListOf() }.add(GlyphAnchorData(nm, x, y, "base"))
                             }
                         }
@@ -728,14 +768,6 @@ object FontFluxJsonImporter {
                         val backCovs = if (lType == 8) (st["backtrackCoverages"] as? JsonArray).orEmpty() else emptyList()
                         val aheadCovs = if (lType == 8) (st["lookaheadCoverages"] as? JsonArray).orEmpty() else emptyList()
                         val records = st["seqLookupRecords"] as? JsonArray ?: continue
-                        val firstRec = records.firstOrNull() as? JsonObject ?: continue
-                        val targetLookupIdx = firstRec["lookupListIndex"]?.jsonPrimitive?.intOrNull ?: continue
-                        val targetLookup = lookupsArr.getOrNull(targetLookupIdx) as? JsonObject ?: continue
-                        val tSub = (targetLookup["subtables"] as? JsonArray)?.firstOrNull() as? JsonObject ?: continue
-                        val vr = tSub["valueRecord"] as? JsonObject ?: continue
-                        val xAdv = vr["xAdvance"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-                        val dx = vr["xPlacement"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-                        val dy = vr["yPlacement"]?.jsonPrimitive?.doubleOrNull ?: 0.0
 
                         fun covToSlot(cEl: JsonElement?): String? {
                             val gids = extractCoverageGids(cEl as? JsonObject)
@@ -743,19 +775,40 @@ object FontFluxJsonImporter {
                             return if (toks.isEmpty()) null else if (toks.size == 1) toks[0] else toks.joinToString(" & ")
                         }
 
-                        val seqSlots = inputCovs.mapNotNull(::covToSlot)
-                        val bSlots = backCovs.reversed().mapNotNull(::covToSlot)
-                        val lSlots = aheadCovs.mapNotNull(::covToSlot)
-                        if (seqSlots.isNotEmpty() && (xAdv != 0.0 || dx != 0.0 || dy != 0.0)) {
-                            kerningMap["kern-${kerningMap.size}"] = KernGroupData(
-                                sequence = seqSlots,
-                                backtrackPattern = bSlots,
-                                lookaheadPattern = lSlots,
-                                value = xAdv,
-                                deltaX = dx,
-                                deltaY = dy,
-                                featureTag = featTag.takeIf { it in setOf("kern", "vkrn", "dist") } ?: "kern"
-                            )
+                        val seqSlotsRaw = inputCovs.map(::covToSlot)
+                        val bSlotsRaw = backCovs.reversed().map(::covToSlot)
+                        val lSlotsRaw = aheadCovs.map(::covToSlot)
+                        if (seqSlotsRaw.any { it == null } || bSlotsRaw.any { it == null } || lSlotsRaw.any { it == null }) continue
+                        val seqSlots = seqSlotsRaw.filterNotNull()
+                        val bSlots = bSlotsRaw.filterNotNull()
+                        val lSlots = lSlotsRaw.filterNotNull()
+                        if (seqSlots.isEmpty()) continue
+
+                        for (recEl in records) {
+                            val rec = recEl as? JsonObject ?: continue
+                            val targetLookupIdx = rec["lookupListIndex"]?.jsonPrimitive?.intOrNull ?: continue
+                            val targetLookup = lookupsArr.getOrNull(targetLookupIdx) as? JsonObject ?: continue
+                            val tSubs = targetLookup["subtables"] as? JsonArray ?: continue
+                            for (tSubEl in tSubs) {
+                                val tSub = tSubEl as? JsonObject ?: continue
+                                val vr = (tSub["valueRecord"] as? JsonObject)
+                                    ?: (tSub["valueRecords"] as? JsonArray)?.firstOrNull() as? JsonObject
+                                    ?: continue
+                                val xAdv = vr["xAdvance"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                                val dx = vr["xPlacement"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                                val dy = vr["yPlacement"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                                if (xAdv != 0.0 || dx != 0.0 || dy != 0.0) {
+                                    kerningMap["kern-${kerningMap.size}"] = KernGroupData(
+                                        sequence = seqSlots,
+                                        backtrackPattern = bSlots,
+                                        lookaheadPattern = lSlots,
+                                        value = xAdv,
+                                        deltaX = dx,
+                                        deltaY = dy,
+                                        featureTag = featTag.takeIf { it in setOf("kern", "vkrn", "dist") } ?: "kern"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -942,6 +995,16 @@ object FontFluxJsonImporter {
                     )
                     i += 2
                 }
+            }
+        }
+        if (pts.size >= 2) {
+            val firstPt = pts.first().p.coord
+            val lastPt = pts.last().p.coord
+            if (kotlin.math.hypot(lastPt.x - firstPt.x, lastPt.y - firstPt.y) <= 1e-3 && !pts.last().h2.use) {
+                if (pts.last().h1.use && !pts[0].h1.use) {
+                    pts[0] = pts[0].copy(h1 = pts.last().h1)
+                }
+                pts.removeAt(pts.lastIndex)
             }
         }
         return if (pts.size >= 2) PathData(name = name, pathPoints = pts) else null

@@ -70,21 +70,33 @@ object PreflightValidator {
         val compiled = OpenTypeCompiler.compile(project)
         val pipeWarnings = compiled.diagnostics.count { it.code == "REMOVED_PIPE_OPERATOR" }
         val cycleWarnings = compiled.diagnostics.count { it.code == "CLASS_CYCLE" }
+        val errorCount = compiled.diagnostics.count { it.severity == com.glyphrstudio.mobile.core.opentype.DiagnosticSeverity.ERROR }
+        val emptyRuleCount = compiled.diagnostics.count {
+            it.code in setOf("EMPTY_LIGATURE", "EMPTY_CALT", "EMPTY_CONTEXT", "EMPTY_KERN_RULE", "RAW_FEA_EMPTY_CLASS")
+        }
         val emptyWarnings = compiled.diagnostics.count { it.code == "EMPTY_CLASS" }
         checks += PreflightCheck(
             id = "opentype",
             label = "OpenType compiler",
-            ok = pipeWarnings == 0 && cycleWarnings == 0,
+            ok = pipeWarnings == 0 && cycleWarnings == 0 && errorCount == 0,
             detail = when {
                 pipeWarnings > 0 -> "$pipeWarnings use removed '|'"
                 cycleWarnings > 0 -> "$cycleWarnings class cycle(s)"
+                errorCount > 0 -> "$errorCount compiler error(s)"
+                emptyRuleCount > 0 -> "${compiled.lookupOrder.size} lookups · $emptyRuleCount skipped rule(s)"
                 emptyWarnings > 0 -> "${compiled.lookupOrder.size} lookups · $emptyWarnings empty class"
                 else -> "${compiled.lookupOrder.size} lookup(s)" + if (compiled.hasVertical) " · vert" else ""
             }
         )
 
+        val allItems = project.glyphs.values +
+            project.ligatures.values +
+            project.components.values +
+            project.positionalAlternatives.values +
+            project.contextualAlternatives.values
+
         val upm = project.settings.font.upm.toDouble().coerceAtLeast(100.0)
-        val extremeGlyphs = project.glyphs.values.count { g ->
+        val extremeGlyphs = allItems.count { g ->
             val b = BezierMath.glyphBounds(g, project) ?: return@count false
             abs(b.minX) > upm * 3 || abs(b.maxX) > upm * 3 || abs(b.minY) > upm * 3 || abs(b.maxY) > upm * 3
         }
@@ -95,7 +107,7 @@ object PreflightValidator {
             detail = if (extremeGlyphs > 0) "$extremeGlyphs glyph(s) exceed 3× UPM" else "All contours in bounds"
         )
 
-        val tinyPaths = project.glyphs.values.sumOf { g ->
+        val tinyPaths = allItems.sumOf { g ->
             g.shapes.count { it is PathData && it.pathPoints.size < 2 }
         }
         checks += PreflightCheck(

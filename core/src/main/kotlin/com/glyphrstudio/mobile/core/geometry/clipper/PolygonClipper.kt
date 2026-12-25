@@ -101,14 +101,14 @@ object PolygonClipper {
                     // Collinear / overlapping check
                     val distA = abs((ej.a.x - ei.a.x) * diy - (ej.a.y - ei.a.y) * dix) / lenI
                     val distB = abs((ej.b.x - ei.a.x) * diy - (ej.b.y - ei.a.y) * dix) / lenI
-                    if (distA <= SNAP_EPS || distB <= SNAP_EPS) {
+                    val dA2 = abs((ei.a.x - ej.a.x) * djy - (ei.a.y - ej.a.y) * djx) / lenJ
+                    val dB2 = abs((ei.b.x - ej.a.x) * djy - (ei.b.y - ej.a.y) * djx) / lenJ
+                    if (distA <= SNAP_EPS || distB <= SNAP_EPS || dA2 <= SNAP_EPS || dB2 <= SNAP_EPS) {
                         val t0 = ((ej.a.x - ei.a.x) * dix + (ej.a.y - ei.a.y) * diy) / lenI2
                         val t1 = ((ej.b.x - ei.a.x) * dix + (ej.b.y - ei.a.y) * diy) / lenI2
                         if (t0 > tTol && t0 < 1.0 - tTol && distA <= SNAP_EPS) splits[i].add(t0)
                         if (t1 > tTol && t1 < 1.0 - tTol && distB <= SNAP_EPS) splits[i].add(t1)
 
-                        val dA2 = abs((ei.a.x - ej.a.x) * djy - (ei.a.y - ej.a.y) * djx) / lenJ
-                        val dB2 = abs((ei.b.x - ej.a.x) * djy - (ei.b.y - ej.a.y) * djx) / lenJ
                         val u0 = ((ei.a.x - ej.a.x) * djx + (ei.a.y - ej.a.y) * djy) / lenJ2
                         val u1 = ((ei.b.x - ej.a.x) * djx + (ei.b.y - ej.a.y) * djy) / lenJ2
                         if (u0 > uTol && u0 < 1.0 - uTol && dA2 <= SNAP_EPS) splits[j].add(u0)
@@ -236,21 +236,33 @@ object PolygonClipper {
             val len = hypot(dx, dy)
             if (len < EPS) continue
 
-            val mx = 0.5 * (s.a.x + s.b.x)
-            val my = 0.5 * (s.a.y + s.b.y)
             val nx = -dy / len
             val ny = dx / len
 
-            // Adaptive safe probe distance so we never step across a nearby non-incident edge.
+            // Adaptive safe probe distance; retry shifted t if a non-incident edge lies within EPS of the midpoint.
+            var mx = 0.5 * (s.a.x + s.b.x)
+            var my = 0.5 * (s.a.y + s.b.y)
             var probe = min(1e-2, 0.25 * len)
-            for (oIdx in atomicSegs.indices) {
-                if (oIdx == sIdx) continue
-                val o = atomicSegs[oIdx]
-                if (mx < o.minX - probe || mx > o.maxX + probe || my < o.minY - probe || my > o.maxY + probe) continue
-                val d = pointToSegmentDist(mx, my, o.a.x, o.a.y, o.b.x, o.b.y)
-                if (d > EPS && d * 0.4 < probe) {
-                    probe = d * 0.4
+            for (tSample in doubleArrayOf(0.5, 0.37, 0.63)) {
+                val tx = s.a.x + dx * tSample
+                val ty = s.a.y + dy * tSample
+                var curProbe = min(1e-2, 0.25 * len)
+                var hitZero = false
+                for (oIdx in atomicSegs.indices) {
+                    if (oIdx == sIdx) continue
+                    val o = atomicSegs[oIdx]
+                    if (tx < o.minX - curProbe || tx > o.maxX + curProbe || ty < o.minY - curProbe || ty > o.maxY + curProbe) continue
+                    val d = pointToSegmentDist(tx, ty, o.a.x, o.a.y, o.b.x, o.b.y)
+                    if (d <= EPS) {
+                        hitZero = true
+                        break
+                    }
+                    if (d * 0.4 < curProbe) {
+                        curProbe = d * 0.4
+                    }
                 }
+                mx = tx; my = ty; probe = curProbe
+                if (!hitZero) break
             }
             probe = max(probe, 1e-7)
 
@@ -466,7 +478,7 @@ object PolygonClipper {
         delta: Double,
         miterLimit: Double = 3.5
     ): List<List<Vec2>> {
-        if (paths.isEmpty() || abs(delta) < 1e-5) return paths
+        if (paths.isEmpty() || !delta.isFinite() || abs(delta) < 1e-5) return paths
         val normalized = unionNonZero(paths)
         if (normalized.isEmpty()) return emptyList()
 

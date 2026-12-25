@@ -180,10 +180,11 @@ object RulePattern {
                     tokens.add(Tok.OpDiff)
                     i++
                 }
-                c == ')' -> i++
+                c == ')' -> return emptyList()
                 else -> {
                     val (atom, nextIdx) = readAtomAt(i)
-                    if (atom != null) tokens.add(Tok.Atom(atom))
+                    if (atom == null) return emptyList()
+                    tokens.add(Tok.Atom(atom))
                     i = if (nextIdx > i) nextIdx else i + 1
                 }
             }
@@ -195,29 +196,24 @@ object RulePattern {
         var ti = 0
         while (ti < tokens.size) {
             val tok = tokens[ti]
-            if (tok is Tok.Atom) {
-                val sb = StringBuilder(tok.text)
-                ti++
-                while (ti + 1 < tokens.size) {
-                    val op = tokens[ti]
-                    val rhs = tokens[ti + 1]
-                    val sym = when (op) {
-                        is Tok.OpUnion -> " & "
-                        is Tok.OpIntersect -> " ^ "
-                        is Tok.OpDiff -> " ! "
-                        is Tok.Atom -> null
-                    }
-                    if (sym != null && rhs is Tok.Atom) {
-                        sb.append(sym).append(rhs.text)
-                        ti += 2
-                    } else {
-                        break
-                    }
+            if (tok !is Tok.Atom) return emptyList()
+            val sb = StringBuilder(tok.text)
+            ti++
+            while (ti < tokens.size && tokens[ti] !is Tok.Atom) {
+                if (ti + 1 >= tokens.size) return emptyList()
+                val op = tokens[ti]
+                val rhs = tokens[ti + 1]
+                val sym = when (op) {
+                    is Tok.OpUnion -> " & "
+                    is Tok.OpIntersect -> " ^ "
+                    is Tok.OpDiff -> " ! "
+                    is Tok.Atom -> return emptyList()
                 }
-                slots.add(sb.toString())
-            } else {
-                ti++
+                if (rhs !is Tok.Atom) return emptyList()
+                sb.append(sym).append(rhs.text)
+                ti += 2
             }
+            slots.add(sb.toString())
         }
         return slots
     }
@@ -309,12 +305,20 @@ object RulePattern {
             out.toList()
         }
         is Expr.Intersect -> {
-            val rightSet = evalExpand(expr.right, classes, universe).toHashSet()
-            evalExpand(expr.left, classes, universe).filter { it in rightSet }.distinct()
+            if (expr.right is Expr.Not && universe.isEmpty()) {
+                evalExpand(expr.left, classes, universe).filter { !evalMatch(expr.right.inner, it, classes) }.distinct()
+            } else {
+                val rightSet = evalExpand(expr.right, classes, universe).toHashSet()
+                evalExpand(expr.left, classes, universe).filter { it in rightSet }.distinct()
+            }
         }
         is Expr.Diff -> {
-            val rightSet = evalExpand(expr.right, classes, universe).toHashSet()
-            evalExpand(expr.left, classes, universe).filter { it !in rightSet }.distinct()
+            if (expr.right is Expr.Not && universe.isEmpty()) {
+                evalExpand(expr.left, classes, universe).filter { evalMatch(expr.right.inner, it, classes) }.distinct()
+            } else {
+                val rightSet = evalExpand(expr.right, classes, universe).toHashSet()
+                evalExpand(expr.left, classes, universe).filter { it !in rightSet }.distinct()
+            }
         }
     }
 
@@ -331,7 +335,7 @@ object RulePattern {
     ): List<String> {
         val parsed = parseSlotExpr(expr) ?: return emptyList()
         val universe = if (universeGlyphNames.isNotEmpty()) universeGlyphNames.distinct()
-        else existingGlyphNames.toList()
+        else existingGlyphNames.filterNot { it == ".notdef" }
         return evalExpandNames(parsed, glyphClasses, existingGlyphNames, codePointToGlyphName, universe)
     }
 
@@ -446,54 +450,74 @@ object RulePattern {
         for (name in deps.keys) visit(name)
 
         val universe = if (universeGlyphNames.isNotEmpty()) universeGlyphNames.distinct()
-        else existingGlyphNames.toList()
+        else existingGlyphNames.filterNot { it == ".notdef" }
 
         for (name in order) {
             if (name in cyclicNames) continue
             val rawExpr = exprEntries[name] ?: continue
-            val slots = parseSequence(rawExpr)
-            if (slots.isEmpty()) {
+            val groups = splitClassDefGroups(rawExpr)
+            if (groups.isEmpty()) {
                 warnings += "Class @$name has invalid expression '$rawExpr' and was skipped."
                 continue
             }
-            val names = if (slots.size == 1) {
-                expandSlotToGlyphNames(slots[0], resolvedNames, existingGlyphNames, codePointToGlyphName, universe)
-            } else {
-                // In class definitions, adjacency (@c@v) expands to the Cartesian product!
-                val expandedSlots = slots.map {
-                    expandSlotToGlyphNames(it, resolvedNames, existingGlyphNames, codePointToGlyphName, universe)
+            val unionNames = linkedSetOf<String>()
+            var anyInvalid = false
+            for (group in groups) {
+                val slots = parseSequence(group)
+                if (slots.isEmpty()) {
+                    anyInvalid = true
+                    continue
                 }
-                if (expandedSlots.any { it.isEmpty() }) {
-                    emptyList()
+                val groupNames = if (slots.size == 1) {
+                    expandSlotToGlyphNames(slots[0], resolvedNames, existingGlyphNames, codePointToGlyphName, universe)
                 } else {
-                    var acc = listOf(emptyList<String>())
-                    for (slotList in expandedSlots) {
-                        val next = mutableListOf<List<String>>()
-                        outer@ for (prefix in acc) {
-                            for (g in slotList) {
-                                next.add(prefix + g)
-                                if (next.size >= 512) break@outer
-                            }
-                        }
-                        acc = next
+                    // Truly adjacent tokens without whitespace/comma (@c@v) expand to Cartesian product!
+                    val expandedSlots = slots.map {
+                        expandSlotToGlyphNames(it, resolvedNames, existingGlyphNames, codePointToGlyphName, universe)
                     }
-                    // Map Cartesian tuple to existing ligature/compound glyph if present, else joined token
-                    acc.mapNotNull { tuple ->
-                        val underscored = tuple.joinToString("_")
-                        val concatenated = tuple.joinToString("")
-                        when {
-                            underscored in existingGlyphNames -> underscored
-                            concatenated in existingGlyphNames -> concatenated
-                            existingGlyphNames.isEmpty() -> concatenated
-                            else -> null
+                    if (expandedSlots.any { it.isEmpty() }) {
+                        emptyList()
+                    } else {
+                        var acc = listOf(emptyList<String>())
+                        for (slotList in expandedSlots) {
+                            val next = mutableListOf<List<String>>()
+                            outer@ for (prefix in acc) {
+                                for (g in slotList) {
+                                    next.add(prefix + g)
+                                    if (next.size >= 512) break@outer
+                                }
+                            }
+                            acc = next
                         }
-                    }.distinct()
+                        acc.mapNotNull { tuple ->
+                            val underscored = tuple.joinToString("_")
+                            val concatenated = tuple.joinToString("")
+                            when {
+                                underscored in existingGlyphNames -> underscored
+                                concatenated in existingGlyphNames -> concatenated
+                                existingGlyphNames.isEmpty() -> concatenated
+                                else -> null
+                            }
+                        }.distinct()
+                    }
                 }
+                unionNames.addAll(groupNames)
             }
-
+            val names = unionNames.toList()
             if (names.isEmpty()) {
-                emptyClasses += name
-                warnings += "Class @$name evaluated to empty for '$rawExpr' and was skipped."
+                if (anyInvalid) {
+                    warnings += "Class @$name has invalid expression '$rawExpr' and was skipped."
+                } else {
+                    // Fallback to pre-seeded static members if the expression used literal glyphs
+                    val staticFallback = staticClasses[name]?.distinct().orEmpty()
+                    if (staticFallback.isNotEmpty()) {
+                        resolvedCps[name] = staticFallback
+                        resolvedNames[name] = staticFallback.map(codePointToGlyphName).distinct()
+                        continue
+                    }
+                    emptyClasses += name
+                    warnings += "Class @$name evaluated to empty for '$rawExpr' and was skipped."
+                }
             } else {
                 resolvedNames[name] = names
                 val cps = names.mapNotNull(glyphNameToCodePoint).distinct()
@@ -512,7 +536,50 @@ object RulePattern {
     }
 
     /**
-     * Splits an exception string into top-level comma-separated forbidden sequence branches
+     * Splits a class-definition expression into top-level union groups separated by whitespace/commas
+     * (outside parentheses and NOT around `&`, `^`, or `!` operators), so `"a e i o u"` and
+     * `"a, e, i, o, u"` expand as a union of 5 members while `"@c@v"` stays adjacent for Cartesian
+     * expansion and `"@c & @v"` / `"(@c ! @x)"` stay intact.
+     */
+    fun splitClassDefGroups(raw: String): List<String> {
+        val s = raw.trim()
+        if (s.isEmpty()) return emptyList()
+        val rawParts = mutableListOf<String>()
+        var depth = 0
+        var start = 0
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            when {
+                c == '(' -> depth++
+                c == ')' -> depth = (depth - 1).coerceAtLeast(0)
+                depth == 0 && (c.isWhitespace() || c == ',') -> {
+                    if (i > start) rawParts += s.substring(start, i)
+                    while (i < s.length && (s[i].isWhitespace() || s[i] == ',')) i++
+                    start = i
+                    continue
+                }
+            }
+            i++
+        }
+        if (start < s.length) rawParts += s.substring(start)
+
+        // Merge parts attached to binary/unary operators (&, ^, !)
+        val merged = mutableListOf<String>()
+        fun endsWithOp(t: String): Boolean = t.endsWith("&") || t.endsWith("^") || t.endsWith("!")
+        fun startsWithBinOp(t: String): Boolean = t.startsWith("&") || t.startsWith("^") || t.startsWith("!")
+        for (part in rawParts) {
+            if (merged.isNotEmpty() && (endsWithOp(merged.last()) || startsWithBinOp(part))) {
+                merged[merged.lastIndex] = "${merged.last()} $part"
+            } else {
+                merged += part
+            }
+        }
+        return merged
+    }
+
+    /**
+     * Splits an exclusion pattern into comma-separated sequence branches
      * (respecting parentheses; `,` avoids conflicting with `&` union, `^` intersect, and `!` diff).
      */
     fun splitExclusionBranches(excludeExpr: String): List<List<String>> {

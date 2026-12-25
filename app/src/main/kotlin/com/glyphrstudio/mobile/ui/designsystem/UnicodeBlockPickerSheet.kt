@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -70,16 +72,27 @@ fun UnicodeBlockPickerSheet(
     var customEnd by remember { mutableStateOf("0xE07F") }
 
     val activePairs = remember(activeRanges) {
-        activeRanges.map { it.begin to it.end }.toSet()
+        activeRanges.filter { it.enabled }.map { it.begin to it.end }.toSet()
     }
 
-    val filtered = remember(query, filterIdx, activePairs) {
-        val base = UnicodeBlocks.search(query, onlyPua = filterIdx == 3)
-        when (filterIdx) {
-            1 -> base.filter { it.plane == "BMP" }
-            2 -> base.filter { it.plane == "SMP" }
-            4 -> base.filter { (it.begin to it.end) in activePairs }
-            else -> base
+    val filtered = remember(query, filterIdx, activePairs, activeRanges) {
+        if (filterIdx == 4) {
+            val q = query.trim().lowercase()
+            activeRanges.filter { it.enabled }.map { r ->
+                com.glyphrstudio.mobile.core.model.UnicodeBlockEntry(
+                    name = r.name.ifBlank { "Custom Range" },
+                    begin = r.begin,
+                    end = r.end,
+                    plane = if (r.begin <= 0xFFFF) "BMP" else "SMP"
+                )
+            }.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.hexRange.lowercase().contains(q) }
+        } else {
+            val base = UnicodeBlocks.search(query, onlyPua = filterIdx == 3)
+            when (filterIdx) {
+                1 -> base.filter { it.plane == "BMP" }
+                2 -> base.filter { it.plane == "SMP" }
+                else -> base
+            }
         }
     }
 
@@ -109,15 +122,21 @@ fun UnicodeBlockPickerSheet(
             }
 
             if (showCustom) {
-                val b = parseCodePointToken(customBegin)
-                val e = parseCodePointToken(customEnd)
-                val valid = b != null && e != null && e >= b && (e - b + 1) <= 65536
+                fun parseHexOnly(raw: String): Int? {
+                    val s = raw.trim().removePrefix("0x").removePrefix("0X").removePrefix("U+").removePrefix("u+")
+                    if (s.isEmpty() || !s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+                    return s.toIntOrNull(16)?.takeIf { it in 0..0x10FFFF }
+                }
+                val b = parseHexOnly(customBegin)
+                val e = parseHexOnly(customEnd)
+                val hitsSurrogates = b != null && e != null && b <= 0xDFFF && e >= 0xD800
+                val valid = b != null && e != null && e >= b && (e - b + 1) <= 65536 && !hitsSurrogates
                 val count = if (b != null && e != null && e >= b) e - b + 1 else 0
 
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -152,7 +171,8 @@ fun UnicodeBlockPickerSheet(
                         }
                         Text(
                             text = when {
-                                b == null || e == null -> "Enter hex codes like 0xE000 or U+2C80"
+                                b == null || e == null -> "Enter hex codes like E000, 0xE000, or U+2C80"
+                                hitsSurrogates -> "Range cannot include UTF-16 surrogates (U+D800–U+DFFF)"
                                 e < b -> "End must be ≥ Begin"
                                 count > 65536 -> "Range capped at 65,536 slots"
                                 else -> "$count slots"
