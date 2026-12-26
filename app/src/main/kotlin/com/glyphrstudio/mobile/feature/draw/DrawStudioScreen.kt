@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import com.glyphrstudio.mobile.ui.designsystem.StudioMotion
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +38,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -76,6 +80,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,6 +97,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
@@ -112,20 +118,27 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.glyphrstudio.mobile.AppScreen
 import com.glyphrstudio.mobile.StudioViewModel
+import com.glyphrstudio.mobile.core.geometry.AlignMode
 import com.glyphrstudio.mobile.core.geometry.BezierMath
+import com.glyphrstudio.mobile.core.geometry.BooleanMode
+import com.glyphrstudio.mobile.core.geometry.BooleanOps
 import com.glyphrstudio.mobile.core.geometry.BoundingBox
 import com.glyphrstudio.mobile.core.geometry.ControlKind
 import com.glyphrstudio.mobile.core.geometry.ControlPointHit
 import com.glyphrstudio.mobile.core.geometry.HitTesting
+import com.glyphrstudio.mobile.core.geometry.OutlineOps
+import com.glyphrstudio.mobile.core.geometry.SegmentHit
 import com.glyphrstudio.mobile.core.geometry.ShapeOps
 import com.glyphrstudio.mobile.core.geometry.ShapeResolver
 import com.glyphrstudio.mobile.core.geometry.Snapping
 import com.glyphrstudio.mobile.core.geometry.Vec2
+import com.glyphrstudio.mobile.core.metrics.MetricsOps
 import com.glyphrstudio.mobile.core.model.ComponentInstanceData
 import com.glyphrstudio.mobile.core.model.ControlPointData
 import com.glyphrstudio.mobile.core.model.CoordData
 import com.glyphrstudio.mobile.core.model.GlyphAnchorData
 import com.glyphrstudio.mobile.core.model.GlyphData
+import com.glyphrstudio.mobile.core.model.GlyphShapeData
 import com.glyphrstudio.mobile.core.model.JoiningType
 import com.glyphrstudio.mobile.core.model.PathData
 import com.glyphrstudio.mobile.core.model.PathPointData
@@ -145,6 +158,7 @@ import com.glyphrstudio.mobile.ui.designsystem.StudioSegmentedGroup
 import com.glyphrstudio.mobile.ui.designsystem.StudioToneBadge
 import com.glyphrstudio.mobile.ui.designsystem.StudioVerticalFloatingDock
 import com.glyphrstudio.mobile.ui.rendering.GlyphPathCache
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -159,6 +173,9 @@ enum class DrawTool(val label: String) {
     BRUSH("Nib"),
     RECT("Rect"),
     OVAL("Oval"),
+    KNIFE("Knife"),
+    SCISSORS("Split"),
+    RULER("Ruler"),
     ANCHOR("Anchor");
 
     val icon: ImageVector
@@ -169,6 +186,9 @@ enum class DrawTool(val label: String) {
             BRUSH -> StudioIcons.ToolBrush
             RECT -> StudioIcons.ToolRect
             OVAL -> StudioIcons.ToolOval
+            KNIFE -> StudioIcons.ToolKnife
+            SCISSORS -> StudioIcons.ToolScissors
+            RULER -> StudioIcons.ToolRuler
             ANCHOR -> StudioIcons.ToolAnchor
         }
 }
@@ -219,8 +239,27 @@ fun DrawStudioScreen(
     var rotateSpec by remember(itemId) { mutableStateOf(RotateSpec()) }
     var rotateSnapshot by remember(itemId) { mutableStateOf<GlyphData?>(null) }
     var rotateTargetIndices by remember(itemId) { mutableStateOf<Set<Int>>(emptySet()) }
+    var showBooleanBar by remember(itemId) { mutableStateOf(false) }
+    var showAlignBar by remember(itemId) { mutableStateOf(false) }
+    var showCleanupDialog by remember(itemId) { mutableStateOf(false) }
+    var cleanupSelectedOnly by remember(itemId) { mutableStateOf(false) }
+    var showExpandPanel by remember(itemId) { mutableStateOf(false) }
+    var expandSpec by remember(itemId) { mutableStateOf(ExpandStrokeSpec()) }
+    var expandSnapshot by remember(itemId) { mutableStateOf<GlyphData?>(null) }
+    var expandTargetIndices by remember(itemId) { mutableStateOf<Set<Int>>(emptySet()) }
+    var showCornerRoundPanel by remember(itemId) { mutableStateOf(false) }
+    var cornerRoundSpec by remember(itemId) { mutableStateOf(CornerRoundSpec()) }
+    var cornerRoundSnapshot by remember(itemId) { mutableStateOf<GlyphData?>(null) }
+    var cornerRoundShapeIdx by remember(itemId) { mutableStateOf<Int?>(null) }
+    var cornerRoundNodeIndices by remember(itemId) { mutableStateOf<Set<Int>>(emptySet()) }
     var nudgeStep by remember { mutableDoubleStateOf(10.0) }
     var inspectorTab by remember { mutableStateOf(0) }
+    var showContextBar by remember { mutableStateOf(false) }
+    var contextPattern by remember { mutableStateOf("") }
+    var showCustomContextDialog by remember { mutableStateOf(false) }
+    val neighborHitRects = remember { mutableListOf<Pair<String, Rect>>() }
+    var lastNeighborTapTime by remember(itemId) { mutableLongStateOf(0L) }
+    var lastNeighborTapId by remember(itemId) { mutableStateOf<String?>(null) }
 
     // Camera state (font units → screen pixels)
     var canvasSize by remember { mutableStateOf(IntSize(1080, 1600)) }
@@ -229,10 +268,15 @@ fun DrawStudioScreen(
     var panY by remember(itemId) { mutableFloatStateOf(900f) }
     var didAutoFit by remember(itemId, isLandscape) { mutableStateOf(false) }
 
-    // Live stroke / pen / loupe states
+    // Live stroke / pen / knife / ruler / loupe states
     val brushSamples = remember { mutableStateListOf<Vec2>() }
     val brushHalfWidths = remember { mutableStateListOf<Double>() }
     val penPoints = remember(itemId) { mutableStateListOf<PathPointData>() }
+    var penPreviewNode by remember(itemId) { mutableStateOf<PathPointData?>(null) }
+    var knifeStartFont by remember(itemId) { mutableStateOf<Vec2?>(null) }
+    var knifeEndFont by remember(itemId) { mutableStateOf<Vec2?>(null) }
+    var rulerStartFont by remember(itemId) { mutableStateOf<Vec2?>(null) }
+    var rulerEndFont by remember(itemId) { mutableStateOf<Vec2?>(null) }
     var dragLoupeScreenPos by remember { mutableStateOf<Offset?>(null) }
     var dragLoupeFontPos by remember { mutableStateOf<Vec2?>(null) }
     var dragLoupeKind by remember { mutableStateOf<ControlKind?>(null) }
@@ -355,12 +399,18 @@ fun DrawStudioScreen(
     }
 
     fun applyRotate() {
-        rotateSnapshot?.let { snap ->
+        val snap = rotateSnapshot
+        val didFlatten = snap != null && abs(rotateSpec.slantDeg) > 0.01 &&
+            rotateTargetIndices.any { snap.shapes.getOrNull(it) is ComponentInstanceData }
+        snap?.let { s ->
             val current = vm.currentProject?.getItem(itemId)
-            if (current != null && current != snap) {
-                vm.historyFor(itemId).push(snap)
+            if (current != null && current != s) {
+                vm.historyFor(itemId).push(s)
                 vm.notifyHistoryChanged()
                 vm.markDirtyAndScheduleSave()
+                if (didFlatten) {
+                    vm.statusBanner = "Flattened linked component to apply slant"
+                }
             }
         }
         showRotatePanel = false
@@ -368,9 +418,295 @@ fun DrawStudioScreen(
         rotateTargetIndices = emptySet()
     }
 
+    fun cancelExpand() {
+        expandSnapshot?.let { snap ->
+            vm.commitGlyphChange(itemId, snap, pushHistory = false)
+        }
+        showExpandPanel = false
+        expandSnapshot = null
+        expandTargetIndices = emptySet()
+    }
+
+    fun applyExpand() {
+        expandSnapshot?.let { snap ->
+            val current = vm.currentProject?.getItem(itemId)
+            if (current != null && current != snap) {
+                vm.historyFor(itemId).push(snap)
+                vm.notifyHistoryChanged()
+                vm.markDirtyAndScheduleSave()
+            }
+        }
+        showExpandPanel = false
+        expandSnapshot = null
+        expandTargetIndices = emptySet()
+    }
+
+    fun cancelCornerRound() {
+        cornerRoundSnapshot?.let { snap ->
+            vm.commitGlyphChange(itemId, snap, pushHistory = false)
+        }
+        showCornerRoundPanel = false
+        cornerRoundSnapshot = null
+        cornerRoundShapeIdx = null
+        cornerRoundNodeIndices = emptySet()
+    }
+
+    fun applyCornerRound() {
+        cornerRoundSnapshot?.let { snap ->
+            val current = vm.currentProject?.getItem(itemId)
+            if (current != null && current != snap) {
+                vm.historyFor(itemId).push(snap)
+                vm.notifyHistoryChanged()
+                vm.markDirtyAndScheduleSave()
+                selectedNode = null
+                selectedNodes = emptySet()
+            }
+        }
+        showCornerRoundPanel = false
+        cornerRoundSnapshot = null
+        cornerRoundShapeIdx = null
+        cornerRoundNodeIndices = emptySet()
+    }
+
     fun commitActiveTransformPanels() {
         if (showResizePanel) applyResize()
         if (showRotatePanel) applyRotate()
+        if (showExpandPanel) applyExpand()
+        if (showCornerRoundPanel) applyCornerRound()
+    }
+
+    fun selectTool(tool: DrawTool) {
+        if (tool != DrawTool.SELECT) {
+            if (showResizePanel) applyResize()
+            if (showRotatePanel) applyRotate()
+            if (showExpandPanel) applyExpand()
+            showBooleanBar = false
+            showAlignBar = false
+        }
+        if (tool != DrawTool.NODE && showCornerRoundPanel) applyCornerRound()
+        if (tool != DrawTool.RULER) {
+            rulerStartFont = null
+            rulerEndFont = null
+        }
+        knifeStartFont = null
+        knifeEndFont = null
+        penPreviewNode = null
+        activeTool = tool
+        toolHintText = tool.label
+    }
+
+    fun commitPenPath(closed: Boolean) {
+        if (penPoints.size < 2) return
+        val current = vm.currentProject?.getItem(itemId) ?: glyph
+        val newPath = PathData(
+            name = "Path ${current.shapes.size + 1}",
+            pathPoints = penPoints.toList(),
+            isClosed = closed
+        )
+        val newIdx = current.shapes.size
+        vm.commitGlyphChange(itemId, current.copy(shapes = current.shapes + newPath))
+        penPoints.clear()
+        penPreviewNode = null
+        selectedShapeIdx = newIdx
+        selectedShapeIndices = setOf(newIdx)
+        activeTool = DrawTool.NODE
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+
+    fun previewExpand(nextSpec: ExpandStrokeSpec) {
+        expandSpec = nextSpec
+        val base = expandSnapshot ?: return
+        val shapes = base.shapes.toMutableList()
+        expandTargetIndices.forEach { idx ->
+            val p = base.shapes.getOrNull(idx) as? PathData ?: return@forEach
+            if (p.visible && !p.locked && p.pathPoints.size >= 2) {
+                shapes[idx] = OutlineOps.expandOpenPath(p, nextSpec.width, nextSpec.cap, nextSpec.nibAngleDeg)
+            }
+        }
+        vm.commitGlyphChange(itemId, base.copy(shapes = shapes), pushHistory = false)
+    }
+
+    fun openExpandFor(indices: Set<Int>) {
+        commitActiveTransformPanels()
+        val current = vm.currentProject?.getItem(itemId) ?: return
+        val valid = indices.filter { idx ->
+            val sh = current.shapes.getOrNull(idx)
+            sh is PathData && sh.visible && !sh.locked && sh.pathPoints.size >= 2
+        }.toSet()
+        if (valid.isEmpty()) return
+        val initialSpec = ExpandStrokeSpec(width = vm.nibWidth.roundToInt().toDouble().coerceIn(8.0, 200.0))
+        expandSnapshot = current
+        expandTargetIndices = valid
+        expandSpec = initialSpec
+        showCoordPad = false
+        showBooleanBar = false
+        showAlignBar = false
+        activeTool = DrawTool.SELECT
+        selectedShapeIndices = valid
+        selectedShapeIdx = valid.maxOrNull()
+        showExpandPanel = true
+        previewExpand(initialSpec)
+    }
+
+    fun previewCornerRound(nextSpec: CornerRoundSpec) {
+        cornerRoundSpec = nextSpec
+        val base = cornerRoundSnapshot ?: return
+        val sIdx = cornerRoundShapeIdx ?: return
+        val path = base.shapes.getOrNull(sIdx) as? PathData ?: return
+        val updated = OutlineOps.roundCorners(path, cornerRoundNodeIndices, nextSpec.radius, nextSpec.style)
+        val shapes = base.shapes.toMutableList()
+        shapes[sIdx] = updated
+        vm.commitGlyphChange(itemId, base.copy(shapes = shapes), pushHistory = false)
+    }
+
+    fun openCornerRoundFor(shapeIdx: Int, cornerIndices: Set<Int>) {
+        commitActiveTransformPanels()
+        val current = vm.currentProject?.getItem(itemId) ?: return
+        val path = current.shapes.getOrNull(shapeIdx) as? PathData ?: return
+        if (!path.visible || path.locked || path.pathPoints.size < 3 || cornerIndices.isEmpty()) return
+        val initialSpec = CornerRoundSpec()
+        cornerRoundSnapshot = current
+        cornerRoundShapeIdx = shapeIdx
+        cornerRoundNodeIndices = cornerIndices
+        cornerRoundSpec = initialSpec
+        showCoordPad = false
+        showCornerRoundPanel = true
+        previewCornerRound(initialSpec)
+    }
+
+    fun applyBoolean(mode: BooleanMode) {
+        commitActiveTransformPanels()
+        val latest = vm.currentProject?.getItem(itemId) ?: return
+        val targetIndices = selectedShapeIndices.filter { idx ->
+            val sh = latest.shapes.getOrNull(idx)
+            sh is PathData && sh.visible && !sh.locked && sh.isClosed && sh.pathPoints.size >= 3
+        }.sorted()
+        if (targetIndices.size < 2) {
+            vm.statusBanner = "Select 2+ closed paths for Boolean ops"
+            return
+        }
+        val targetPaths = targetIndices.map { latest.shapes[it] as PathData }
+        val resultPaths = BooleanOps.apply(targetPaths, mode)
+        val tagged = latest.shapes.mapIndexed { i, sh -> i to sh }.toMutableList()
+        val insertAt = targetIndices.first()
+        val removeSet = targetIndices.toSet()
+        tagged.removeAll { it.first in removeSet }
+        val safeInsert = insertAt.coerceIn(0, tagged.size)
+        tagged.addAll(safeInsert, resultPaths.map { -1 to it })
+        val nextShapes = mutableListOf<GlyphShapeData>()
+        val nextSel = mutableSetOf<Int>()
+        tagged.forEachIndexed { newIdx, (origIdx, sh) ->
+            nextShapes.add(sh)
+            if (origIdx == -1) nextSel.add(newIdx)
+        }
+        selectedShapeIndices = nextSel
+        selectedShapeIdx = nextSel.maxOrNull()
+        selectedNode = null
+        selectedNodes = emptySet()
+        showBooleanBar = false
+        vm.commitGlyphChange(itemId, latest.copy(shapes = nextShapes))
+        val modeLabel = when (mode) {
+            BooleanMode.UNION -> "Union"
+            BooleanMode.SUBTRACT -> "Subtract"
+            BooleanMode.INTERSECT -> "Intersect"
+            BooleanMode.EXCLUDE -> "Exclude"
+        }
+        vm.statusBanner = "$modeLabel complete (${resultPaths.size} path${if (resultPaths.size == 1) "" else "s"})"
+    }
+
+    fun applyAlign(mode: AlignMode) {
+        commitActiveTransformPanels()
+        val latest = vm.currentProject?.getItem(itemId) ?: return
+        val projNow = vm.currentProject ?: return
+        val indices = selectedShapeIndices.filter { i ->
+            val sh = latest.shapes.getOrNull(i)
+            sh is ComponentInstanceData || (sh is PathData && sh.visible && !sh.locked)
+        }.toSet()
+        if ((mode == AlignMode.DISTRIBUTE_H || mode == AlignMode.DISTRIBUTE_V) && indices.size < 3) {
+            vm.statusBanner = "Select 3+ shapes to distribute"
+            return
+        }
+        val aligned = OutlineOps.alignShapes(latest.shapes, indices, mode, projNow)
+        if (aligned != latest.shapes) {
+            vm.commitGlyphChange(itemId, latest.copy(shapes = aligned))
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    fun joinSelectedOpenPaths() {
+        commitActiveTransformPanels()
+        val latest = vm.currentProject?.getItem(itemId) ?: return
+        val sorted = selectedShapeIndices.filter { it in latest.shapes.indices }.sorted()
+        if (sorted.size != 2) return
+        val first = latest.shapes[sorted[0]] as? PathData ?: return
+        val second = latest.shapes[sorted[1]] as? PathData ?: return
+        if (!first.visible || first.locked || first.isClosed || !second.visible || second.locked || second.isClosed) return
+        val joined = OutlineOps.joinOpenPaths(first, second, maxGapSnap = 40.0)
+        val shapes = latest.shapes.toMutableList()
+        shapes[sorted[0]] = joined
+        shapes.removeAt(sorted[1])
+        selectedShapeIndices = setOf(sorted[0])
+        selectedShapeIdx = sorted[0]
+        selectedNode = null
+        selectedNodes = emptySet()
+        vm.commitGlyphChange(itemId, latest.copy(shapes = shapes))
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        vm.statusBanner = if (joined.isClosed) "Joined into closed contour" else "Joined open paths"
+    }
+
+    fun runCleanup(action: String, selectedOnly: Boolean) {
+        commitActiveTransformPanels()
+        val latest = vm.currentProject?.getItem(itemId) ?: return
+        val targetIndices = if (selectedOnly) {
+            val selSet = buildSet {
+                addAll(selectedShapeIndices)
+                selectedNode?.shapeIndex?.let(::add)
+                selectedNodes.forEach { add(it.first) }
+            }
+            selSet.filter { idx ->
+                val sh = latest.shapes.getOrNull(idx)
+                sh is PathData && sh.visible && !sh.locked
+            }.sorted()
+        } else {
+            latest.shapes.indices.filter { idx ->
+                val sh = latest.shapes[idx]
+                sh is PathData && sh.visible && !sh.locked
+            }
+        }
+        if (targetIndices.isEmpty()) {
+            vm.statusBanner = "No unlocked paths to clean"
+            return
+        }
+        val origPaths = targetIndices.map { latest.shapes[it] as PathData }
+        val cleaned = when (action) {
+            "extrema" -> origPaths.map(OutlineOps::addExtrema)
+            "direction" -> OutlineOps.correctPathDirection(origPaths)
+            "simplify" -> origPaths.map { OutlineOps.simplifyPath(it) }
+            "round" -> origPaths.map(OutlineOps::roundToInteger)
+            else -> OutlineOps.cleanupAll(origPaths)
+        }
+        val shapes = latest.shapes.toMutableList()
+        var changed = false
+        targetIndices.forEachIndexed { k, sIdx ->
+            if (cleaned[k] != shapes[sIdx]) {
+                shapes[sIdx] = cleaned[k]
+                changed = true
+            }
+        }
+        if (changed) {
+            selectedNode = null
+            selectedNodes = emptySet()
+            vm.commitGlyphChange(itemId, latest.copy(shapes = shapes))
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        val label = when (action) {
+            "extrema" -> "Extrema added"
+            "direction" -> "Path direction corrected"
+            "simplify" -> "Paths simplified"
+            "round" -> "Coordinates rounded"
+            else -> "Cleanup complete"
+        }
+        vm.statusBanner = if (changed) label else "Already clean"
     }
 
     val navNeighbors: Pair<String?, String?> = remember(itemId, vm.revision) {
@@ -443,6 +779,9 @@ fun DrawStudioScreen(
 
     fun openSiblingGlyph(targetId: String) {
         if (targetId == itemId) return
+        lastNeighborTapId = null
+        lastNeighborTapTime = 0L
+        neighborHitRects.clear()
         commitActiveTransformPanels()
         vm.ensureGlyphExists(targetId)
         if (vm.screenStack.size > 1 && vm.currentScreen is AppScreen.Draw) {
@@ -453,23 +792,14 @@ fun DrawStudioScreen(
 
     fun performContextAction() {
         when (activeTool) {
-            DrawTool.PEN -> {
-                if (penPoints.size >= 2) {
-                    val newPath = PathData(name = "Path ${glyph.shapes.size + 1}", pathPoints = penPoints.toList())
-                    val newIdx = glyph.shapes.size
-                    vm.commitGlyphChange(itemId, glyph.copy(shapes = glyph.shapes + newPath))
-                    penPoints.clear()
-                    selectedShapeIdx = newIdx
-                    selectedShapeIndices = setOf(newIdx)
-                    activeTool = DrawTool.NODE
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                }
-            }
+            DrawTool.PEN -> commitPenPath(closed = true)
             DrawTool.NODE -> {
                 val targetIdx = selectedShapeIdx ?: glyph.shapes.indexOfLast { it is PathData && it.visible && !it.locked }
                 val path = glyph.shapes.getOrNull(targetIdx) as? PathData
                 if (path != null && path.visible && !path.locked && path.pathPoints.size >= 2) {
-                    val segIdx = if (selectedNode?.shapeIndex == targetIdx) selectedNode!!.pointIndex else 0
+                    val maxSeg = if (path.isClosed) path.pathPoints.size - 1 else path.pathPoints.size - 2
+                    val rawSeg = if (selectedNode?.shapeIndex == targetIdx) selectedNode!!.pointIndex else 0
+                    val segIdx = rawSeg.coerceIn(0, maxSeg.coerceAtLeast(0))
                     val updated = BezierMath.insertPointOnSegment(path, segIdx, 0.5)
                     if (updated != path) {
                         val shapes = glyph.shapes.toMutableList()
@@ -493,8 +823,10 @@ fun DrawStudioScreen(
         rotateSnapshot = current
         rotateTargetIndices = valid
         val singleComp = if (valid.size == 1) current.shapes[valid.first()] as? ComponentInstanceData else null
-        rotateSpec = RotateSpec(angleDeg = singleComp?.rotation ?: 0.0, anchor = ScaleAnchor.CENTER)
+        rotateSpec = RotateSpec(angleDeg = singleComp?.rotation ?: 0.0, slantDeg = 0.0, anchor = ScaleAnchor.CENTER)
         showCoordPad = false
+        showBooleanBar = false
+        showAlignBar = false
         activeTool = DrawTool.SELECT
         selectedShapeIndices = valid
         selectedShapeIdx = valid.maxOrNull()
@@ -522,17 +854,30 @@ fun DrawStudioScreen(
             ScaleAnchor.BASELINE -> bounds?.minY ?: 0.0
             ScaleAnchor.CENTER -> bounds?.centerY ?: 0.0
         }
-        val shapes = base.shapes.toMutableList()
+        val applySlant = abs(nextSpec.slantDeg) > 0.01
         val isSingleComp = rotateTargetIndices.size == 1 && base.shapes.getOrNull(rotateTargetIndices.first()) is ComponentInstanceData
-        rotateTargetIndices.forEach { idx ->
-            when (val sh = base.shapes.getOrNull(idx)) {
-                is PathData -> if (sh.visible && !sh.locked) {
-                    shapes[idx] = ShapeOps.rotate(sh, nextSpec.angleDeg, cx, cy)
+        val nextShapes = mutableListOf<GlyphShapeData>()
+        val nextSel = mutableSetOf<Int>()
+        base.shapes.forEachIndexed { idx, sh ->
+            if (idx !in rotateTargetIndices) {
+                nextShapes.add(sh)
+                return@forEachIndexed
+            }
+            when (sh) {
+                is PathData -> {
+                    if (sh.visible && !sh.locked) {
+                        val rotated = if (abs(nextSpec.angleDeg) > 1e-4) ShapeOps.rotate(sh, nextSpec.angleDeg, cx, cy) else sh
+                        val finalPath = if (applySlant) OutlineOps.slantPath(rotated, nextSpec.slantDeg, cx, cy) else rotated
+                        nextSel.add(nextShapes.size)
+                        nextShapes.add(finalPath)
+                    } else {
+                        nextShapes.add(sh)
+                    }
                 }
                 is ComponentInstanceData -> {
                     val rawRot = if (isSingleComp) nextSpec.angleDeg else sh.rotation + nextSpec.angleDeg
                     val wrapped = ((rawRot + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
-                    val finalRot = if (kotlin.math.abs(rawRot - 180.0) < 1e-4) 180.0 else wrapped
+                    val finalRot = if (abs(rawRot - 180.0) < 1e-4) 180.0 else wrapped
                     // Compensate translation so multi-shape / non-center pivot rotates the component about (cx, cy) too
                     var newTx = sh.translateX
                     var newTy = sh.translateY
@@ -549,16 +894,32 @@ fun DrawStudioScreen(
                             newTy += rotY - compBounds.centerY
                         }
                     }
-                    shapes[idx] = sh.copy(
+                    val rotatedComp = sh.copy(
                         rotation = finalRot,
                         translateX = newTx,
                         translateY = newTy
                     )
+                    if (applySlant) {
+                        val resolved = ShapeResolver.resolveComponentInstance(rotatedComp, projNow)
+                        if (resolved.isNotEmpty()) {
+                            resolved.forEach { rp ->
+                                nextSel.add(nextShapes.size)
+                                nextShapes.add(OutlineOps.slantPath(rp, nextSpec.slantDeg, cx, cy))
+                            }
+                        } else {
+                            nextSel.add(nextShapes.size)
+                            nextShapes.add(rotatedComp)
+                        }
+                    } else {
+                        nextSel.add(nextShapes.size)
+                        nextShapes.add(rotatedComp)
+                    }
                 }
-                null -> Unit
             }
         }
-        vm.commitGlyphChange(itemId, base.copy(shapes = shapes), pushHistory = false)
+        selectedShapeIndices = nextSel
+        selectedShapeIdx = nextSel.maxOrNull()
+        vm.commitGlyphChange(itemId, base.copy(shapes = nextShapes), pushHistory = false)
     }
 
     fun openResizeFor(indices: Set<Int>) {
@@ -584,6 +945,8 @@ fun DrawStudioScreen(
             ResizeSpec()
         }
         showCoordPad = false
+        showBooleanBar = false
+        showAlignBar = false
         activeTool = DrawTool.SELECT
         selectedShapeIndices = valid
         selectedShapeIdx = valid.maxOrNull()
@@ -657,6 +1020,15 @@ fun DrawStudioScreen(
     val curNibAngle by rememberUpdatedState(vm.nibAngleDeg)
     val curNibPressure by rememberUpdatedState(vm.nibUsePressure)
     val curFontUpm by rememberUpdatedState(font.upm)
+    val curContextPattern by rememberUpdatedState(contextPattern)
+    val curOpenSiblingGlyph by rememberUpdatedState<(String) -> Unit> { openSiblingGlyph(it) }
+    val parsedContext = remember(contextPattern) {
+        if (contextPattern.isBlank()) null else MetricsOps.parseContextString(contextPattern)
+    }
+    val hasActiveContext = parsedContext != null
+    val contextClasses = remember(vm.revision, hasActiveContext) {
+        if (hasActiveContext) ScriptShaper.resolveProjectClasses(project) else emptyMap()
+    }
 
     val draftingCanvas: @Composable () -> Unit = {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -681,6 +1053,39 @@ fun DrawStudioScreen(
                         ((curPanYState - pt.y) / curZoomState).toDouble()
                     )
 
+                    fun curFontToScreen(p: Vec2): Offset = Offset(
+                        (curPanXState + p.x * curZoomState).toFloat(),
+                        (curPanYState - p.y * curZoomState).toFloat()
+                    )
+
+                    fun snapRulerPoint(raw: Vec2, g: GlyphData): Vec2 {
+                        val projNow = vm.currentProject ?: return raw
+                        val visiblePaths = ShapeResolver.resolvePaths(g, projNow)
+                        return OutlineOps.nearestContourSnapPoint(visiblePaths, raw, 18.0 / curZoomState) ?: raw
+                    }
+
+                    fun checkNeighborDoubleTap(tapPos: Offset, tapTimeMs: Long) {
+                        if (curContextPattern.isBlank() || neighborHitRects.isEmpty()) {
+                            lastNeighborTapId = null
+                            return
+                        }
+                        val hit = neighborHitRects.lastOrNull { (_, rect) -> rect.contains(tapPos) }
+                        if (hit == null) {
+                            lastNeighborTapId = null
+                            return
+                        }
+                        val nbId = hit.first
+                        if (lastNeighborTapId == nbId && (tapTimeMs - lastNeighborTapTime) in 0L..350L) {
+                            lastNeighborTapId = null
+                            lastNeighborTapTime = 0L
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            curOpenSiblingGlyph(nbId)
+                        } else {
+                            lastNeighborTapId = nbId
+                            lastNeighborTapTime = tapTimeMs
+                        }
+                    }
+
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val toolNow = curToolState
@@ -688,6 +1093,18 @@ fun DrawStudioScreen(
                         var lastPos = down.position
                         var multiTouch = false
                         var moved = false
+
+                        // Multi-finger quick tap tracking (2-finger = Undo, 3-finger = Redo)
+                        val downTimeMs = down.uptimeMillis
+                        var lastEventTimeMs = downTimeMs
+                        var maxPointerCount = 1
+                        var multiTapCanceled = false
+                        var maxMultiMovePx = 0f
+                        val pointerDownPositions = mutableMapOf(down.id to down.position)
+                        var prePinchZoom = curZoomState
+                        var prePinchPanX = curPanXState
+                        var prePinchPanY = curPanYState
+                        var pendingPinchDragSnapshot: GlyphData? = null
 
                         val startFont = curScreenToFont(down.position)
                         val currentGlyph = vm.currentProject?.getItem(itemId) ?: return@awaitEachGesture
@@ -701,6 +1118,14 @@ fun DrawStudioScreen(
                         var prePan = false
                         var baseNodesForMarquee = emptySet<Pair<Int, Int>>()
                         var baseShapesForMarquee = emptySet<Int>()
+
+                        // Tier 1 tool-specific gesture states
+                        val penAnchor = if (toolNow == DrawTool.PEN) curSnapFn(startFont) else startFont
+                        val penCloseToFirst = if (toolNow == DrawTool.PEN && penPoints.size >= 2) {
+                            val firstS = curFontToScreen(Vec2(penPoints[0].p.coord.x, penPoints[0].p.coord.y))
+                            hypot((down.position.x - firstS.x).toDouble(), (down.position.y - firstS.y).toDouble()) <= 28.0 * densityPx
+                        } else false
+                        val rulerDownSnapped = if (toolNow == DrawTool.RULER) snapRulerPoint(startFont, currentGlyph) else startFont
 
                         if (toolNow == DrawTool.NODE) {
                             val candidate = HitTesting.findControlPoint(currentGlyph, startFont, curZoomState.toDouble(), isStylus)
@@ -784,6 +1209,9 @@ fun DrawStudioScreen(
                             val factor = if (curNibPressure) (0.45 + p * 0.9) else 1.0
                             brushSamples.add(startFont)
                             brushHalfWidths.add((curNibWidth * 0.5) * factor)
+                        } else if (toolNow == DrawTool.KNIFE) {
+                            knifeStartFont = startFont
+                            knifeEndFont = startFont
                         }
 
                         // Hold & drag marquee detection on empty canvas for both Move and Nodes
@@ -793,14 +1221,30 @@ fun DrawStudioScreen(
                             val outcome = withTimeoutOrNull(260L) {
                                 while (true) {
                                     val ev = awaitPointerEvent()
+                                    val evTime = ev.changes.maxOfOrNull { it.uptimeMillis } ?: lastEventTimeMs
+                                    lastEventTimeMs = evTime
                                     val pressed = ev.changes.filter { it.pressed }
+                                    pressed.forEach { c ->
+                                        if (c.id !in pointerDownPositions) pointerDownPositions[c.id] = c.position
+                                        val d = (c.position - pointerDownPositions[c.id]!!).getDistance()
+                                        if (d > maxMultiMovePx) maxMultiMovePx = d
+                                    }
+                                    if (maxMultiMovePx > touchSlopPx * 2.5f) multiTapCanceled = true
                                     if (pressed.isEmpty()) return@withTimeoutOrNull "UP"
-                                    if (pressed.size >= 2) return@withTimeoutOrNull "MULTI"
+                                    if (pressed.size >= 2) {
+                                        maxPointerCount = max(maxPointerCount, pressed.size)
+                                        if (maxPointerCount >= 4) multiTapCanceled = true
+                                        prePinchZoom = curZoomState
+                                        prePinchPanX = curPanXState
+                                        prePinchPanY = curPanYState
+                                        return@withTimeoutOrNull "MULTI"
+                                    }
                                     val ch = pressed.first()
                                     if ((ch.position - down.position).getDistance() > slop) {
                                         lastPos = ch.position
                                         panX = curPanXState + (ch.position.x - down.position.x)
                                         panY = curPanYState + (ch.position.y - down.position.y)
+                                        multiTapCanceled = true
                                         ch.consume()
                                         return@withTimeoutOrNull "PAN"
                                     }
@@ -817,11 +1261,13 @@ fun DrawStudioScreen(
                                         selectedShapeIdx = null
                                         selectedShapeIndices = emptySet()
                                     }
+                                    checkNeighborDoubleTap(down.position, downTimeMs)
                                 }
                                 "MULTI" -> multiTouch = true
                                 "PAN" -> prePan = true
                                 null -> {
                                     inMarquee = true
+                                    multiTapCanceled = true
                                     marqueeActive = true
                                     marqueeStartFont = startFont
                                     marqueeEndFont = startFont
@@ -837,20 +1283,33 @@ fun DrawStudioScreen(
 
                         while (!earlyRelease) {
                             val event = awaitPointerEvent()
+                            val evTime = event.changes.maxOfOrNull { it.uptimeMillis } ?: lastEventTimeMs
+                            lastEventTimeMs = evTime
                             val pressed = event.changes.filter { it.pressed }
+                            pressed.forEach { c ->
+                                if (c.id !in pointerDownPositions) pointerDownPositions[c.id] = c.position
+                                val d = (c.position - pointerDownPositions[c.id]!!).getDistance()
+                                if (d > maxMultiMovePx) maxMultiMovePx = d
+                            }
+                            if (maxMultiMovePx > touchSlopPx * 2.5f) multiTapCanceled = true
                             if (pressed.isEmpty()) break
 
                             if (pressed.size >= 2) {
+                                maxPointerCount = max(maxPointerCount, pressed.size)
+                                if (maxPointerCount >= 4) multiTapCanceled = true
                                 if (!multiTouch) {
-                                    // Clean up any partial single-finger drag or brush ribbon on pinch transition
+                                    prePinchZoom = curZoomState
+                                    prePinchPanX = curPanXState
+                                    prePinchPanY = curPanYState
+                                    // Defer history push until we know whether this is a 2/3-finger tap or a real edit+pinch
                                     if (dragSnapshot != null && moved && (hitNode != null || draggingShape)) {
-                                        vm.historyFor(itemId).push(dragSnapshot)
-                                        vm.notifyHistoryChanged()
-                                        vm.markDirtyAndScheduleSave()
-                                        dragSnapshot = null
+                                        pendingPinchDragSnapshot = dragSnapshot
                                     }
                                     brushSamples.clear()
                                     brushHalfWidths.clear()
+                                    penPreviewNode = null
+                                    knifeStartFont = null
+                                    knifeEndFont = null
                                 }
                                 multiTouch = true
                                 inMarquee = false
@@ -1021,7 +1480,50 @@ fun DrawStudioScreen(
                                     }
                                     ch.consume()
                                 }
-                                DrawTool.PEN, DrawTool.RECT, DrawTool.OVAL, DrawTool.ANCHOR -> {
+                                DrawTool.PEN -> {
+                                    if (moved && !penCloseToFirst) {
+                                        val dx = fPos.x - penAnchor.x
+                                        val dy = fPos.y - penAnchor.y
+                                        penPreviewNode = PathPointData(
+                                            type = "symmetric",
+                                            p = ControlPointData(penAnchor.toCoord(), use = true),
+                                            h1 = ControlPointData(CoordData(penAnchor.x - dx, penAnchor.y - dy), use = true),
+                                            h2 = ControlPointData(CoordData(penAnchor.x + dx, penAnchor.y + dy), use = true)
+                                        )
+                                        dragLoupeScreenPos = pos
+                                        dragLoupeFontPos = fPos
+                                        dragLoupeKind = ControlKind.H2
+                                    }
+                                    ch.consume()
+                                }
+                                DrawTool.KNIFE -> {
+                                    knifeEndFont = fPos
+                                    if (moved) {
+                                        dragLoupeScreenPos = pos
+                                        dragLoupeFontPos = fPos
+                                        dragLoupeKind = ControlKind.P
+                                    }
+                                    ch.consume()
+                                }
+                                DrawTool.RULER -> {
+                                    if (moved) {
+                                        val snappedEnd = snapRulerPoint(fPos, currentGlyph)
+                                        rulerStartFont = rulerDownSnapped
+                                        rulerEndFont = snappedEnd
+                                        dragLoupeScreenPos = pos
+                                        dragLoupeFontPos = snappedEnd
+                                        dragLoupeKind = ControlKind.P
+                                    }
+                                    ch.consume()
+                                }
+                                DrawTool.SCISSORS -> {
+                                    if (moved) {
+                                        panX = curPanXState + (pos.x - lastPos.x)
+                                        panY = curPanYState + (pos.y - lastPos.y)
+                                    }
+                                    ch.consume()
+                                }
+                                DrawTool.RECT, DrawTool.OVAL, DrawTool.ANCHOR -> {
                                     ch.consume()
                                 }
                             }
@@ -1035,7 +1537,47 @@ fun DrawStudioScreen(
                         marqueeStartFont = null
                         marqueeEndFont = null
 
-                        if (!earlyRelease && !multiTouch && !inMarquee && !prePan) {
+                        val isMultiTap = !prePan &&
+                            maxPointerCount in 2..3 &&
+                            !multiTapCanceled &&
+                            (lastEventTimeMs - downTimeMs) <= 320L &&
+                            maxMultiMovePx < touchSlopPx * 2.5f
+
+                        if (isMultiTap) {
+                            zoom = prePinchZoom
+                            panX = prePinchPanX
+                            panY = prePinchPanY
+                            pendingPinchDragSnapshot?.let { snap ->
+                                vm.commitGlyphChange(itemId, snap, pushHistory = false)
+                            }
+                            pendingPinchDragSnapshot = null
+                            knifeStartFont = null
+                            knifeEndFont = null
+                            penPreviewNode = null
+                            commitActiveTransformPanels()
+                            if (maxPointerCount == 2) {
+                                vm.undoActiveGlyph(itemId)
+                                toolHintText = "Undo"
+                            } else {
+                                vm.redoActiveGlyph(itemId)
+                                toolHintText = "Redo"
+                            }
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        } else if (pendingPinchDragSnapshot != null) {
+                            vm.historyFor(itemId).push(pendingPinchDragSnapshot!!)
+                            vm.notifyHistoryChanged()
+                            vm.markDirtyAndScheduleSave()
+                            pendingPinchDragSnapshot = null
+                        }
+
+                        val knifeA = knifeStartFont
+                        val knifeB = knifeEndFont
+                        knifeStartFont = null
+                        knifeEndFont = null
+                        val draggedPenNode = penPreviewNode
+                        penPreviewNode = null
+
+                        if (!isMultiTap && !earlyRelease && !multiTouch && !inMarquee && !prePan) {
                             when {
                                 toolNow == DrawTool.NODE && hitNode != null && moved && dragSnapshot != null -> {
                                     vm.historyFor(itemId).push(dragSnapshot)
@@ -1050,24 +1592,116 @@ fun DrawStudioScreen(
                                 toolNow == DrawTool.NODE && hitNode == null && !moved -> {
                                     selectedNode = null
                                     selectedNodes = emptySet()
+                                    if (maxPointerCount == 1) checkNeighborDoubleTap(down.position, downTimeMs)
                                 }
                                 toolNow == DrawTool.SELECT && !draggingShape && !moved -> {
                                     if (!multiSelectMode) {
                                         selectedShapeIdx = null
                                         selectedShapeIndices = emptySet()
                                     }
+                                    if (maxPointerCount == 1) checkNeighborDoubleTap(down.position, downTimeMs)
                                 }
-                                toolNow == DrawTool.PEN && !moved -> {
-                                    val snapped = curSnapFn(startFont)
-                                    penPoints.add(
-                                        PathPointData(
-                                            type = "corner",
-                                            p = ControlPointData(snapped.toCoord(), use = true),
-                                            h1 = ControlPointData(snapped.toCoord(), use = false),
-                                            h2 = ControlPointData(snapped.toCoord(), use = false)
+                                toolNow == DrawTool.PEN -> {
+                                    if (penCloseToFirst && !moved) {
+                                        commitPenPath(closed = true)
+                                    } else if (draggedPenNode != null) {
+                                        penPoints.add(draggedPenNode)
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    } else if (!moved) {
+                                        penPoints.add(
+                                            PathPointData(
+                                                type = "corner",
+                                                p = ControlPointData(penAnchor.toCoord(), use = true),
+                                                h1 = ControlPointData(penAnchor.toCoord(), use = false),
+                                                h2 = ControlPointData(penAnchor.toCoord(), use = false)
+                                            )
                                         )
-                                    )
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                                toolNow == DrawTool.KNIFE && moved && knifeA != null && knifeB != null &&
+                                    knifeA.distanceTo(knifeB) > 12.0 / curZoomState -> {
+                                    val selectedClosed = selectedShapeIndices.filter { idx ->
+                                        val p = currentGlyph.shapes.getOrNull(idx) as? PathData
+                                        p != null && p.visible && !p.locked && p.isClosed && p.pathPoints.size >= 3
+                                    }.sorted()
+                                    val targetIndices = if (selectedClosed.isNotEmpty()) {
+                                        selectedClosed
+                                    } else {
+                                        currentGlyph.shapes.indices.filter { idx ->
+                                            val p = currentGlyph.shapes[idx] as? PathData
+                                            p != null && p.visible && !p.locked && p.isClosed && p.pathPoints.size >= 3
+                                        }
+                                    }
+                                    if (targetIndices.isNotEmpty()) {
+                                        val targetPaths = targetIndices.map { currentGlyph.shapes[it] as PathData }
+                                        val sliced = OutlineOps.slicePathsByLine(targetPaths, knifeA, knifeB)
+                                        if (sliced != targetPaths) {
+                                            val removeSet = targetIndices.toSet()
+                                            val tagged = currentGlyph.shapes.mapIndexed { i, sh -> i to sh }.toMutableList()
+                                            val insertAt = targetIndices.first()
+                                            tagged.removeAll { it.first in removeSet }
+                                            val safeInsert = insertAt.coerceIn(0, tagged.size)
+                                            tagged.addAll(safeInsert, sliced.map { -1 to it })
+                                            val nextShapes = mutableListOf<GlyphShapeData>()
+                                            val nextSel = mutableSetOf<Int>()
+                                            tagged.forEachIndexed { newIdx, (origIdx, sh) ->
+                                                nextShapes.add(sh)
+                                                if (origIdx == -1) nextSel.add(newIdx)
+                                            }
+                                            selectedShapeIndices = nextSel
+                                            selectedShapeIdx = nextSel.maxOrNull()
+                                            selectedNode = null
+                                            selectedNodes = emptySet()
+                                            vm.commitGlyphChange(itemId, currentGlyph.copy(shapes = nextShapes))
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            vm.statusBanner = "Sliced into ${sliced.size} contour${if (sliced.size == 1) "" else "s"}"
+                                        }
+                                    }
+                                }
+                                toolNow == DrawTool.SCISSORS && !moved -> {
+                                    val maxDist = 36.0 / curZoomState
+                                    var bestShapeIdx = -1
+                                    var bestHit: SegmentHit? = null
+                                    currentGlyph.shapes.forEachIndexed { sIdx, sh ->
+                                        if (sh is PathData && sh.visible && !sh.locked && sh.pathPoints.size >= 2) {
+                                            val hit = nearestSegmentOnPath(sh, startFont)
+                                            if (hit != null && hit.distance <= maxDist && (bestHit == null || hit.distance < bestHit!!.distance)) {
+                                                bestShapeIdx = sIdx
+                                                bestHit = hit
+                                            }
+                                        }
+                                    }
+                                    if (bestShapeIdx >= 0 && bestHit != null) {
+                                        val origPath = currentGlyph.shapes[bestShapeIdx] as PathData
+                                        val split = OutlineOps.splitContourOpen(origPath, bestHit!!.segmentIndex, bestHit!!.t)
+                                        if (split.size == 1 && split[0] == origPath) {
+                                            vm.statusBanner = "Tap away from endpoints to split"
+                                        } else {
+                                            val shapes = currentGlyph.shapes.toMutableList()
+                                            shapes.removeAt(bestShapeIdx)
+                                            shapes.addAll(bestShapeIdx, split)
+                                            val nextSel = (bestShapeIdx until bestShapeIdx + split.size).toSet()
+                                            selectedShapeIndices = nextSel
+                                            selectedShapeIdx = nextSel.maxOrNull()
+                                            selectedNode = null
+                                            selectedNodes = emptySet()
+                                            vm.commitGlyphChange(itemId, currentGlyph.copy(shapes = shapes))
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            vm.statusBanner = if (origPath.isClosed) "Opened contour" else "Split into ${split.size} paths"
+                                        }
+                                    } else {
+                                        vm.statusBanner = "Tap near a path outline to split"
+                                        if (maxPointerCount == 1) checkNeighborDoubleTap(down.position, downTimeMs)
+                                    }
+                                }
+                                toolNow == DrawTool.KNIFE && !moved -> {
+                                    if (maxPointerCount == 1) checkNeighborDoubleTap(down.position, downTimeMs)
+                                }
+                                toolNow == DrawTool.RULER && !moved -> {
+                                    rulerStartFont = null
+                                    rulerEndFont = null
+                                    if (maxPointerCount == 1) checkNeighborDoubleTap(down.position, downTimeMs)
                                 }
                                 toolNow == DrawTool.BRUSH && brushSamples.size >= 2 -> {
                                     val ribbon = BezierMath.strokeToRibbonPath(
@@ -1206,16 +1840,116 @@ fun DrawStudioScreen(
                 }
             }
 
-            // Main glyph shapes (resolving ComponentInstanceData too!)
-            val cached = vm.pathCache.get(glyph.id, vm.revision, glyph, project)
-            withTransform({
-                translate(panX, panY)
-                scale(zoom, -zoom, Offset.Zero)
-            }) {
-                if (project.settings.app.canvasDisplayModeFilled) {
-                    drawPath(cached.path, color = inkColor.copy(alpha = 0.9f))
-                } else {
-                    drawPath(cached.path, color = inkColor, style = Stroke(width = 2.4f / zoom))
+            // In-context flanking neighbor glyphs with live kerning
+            neighborHitRects.clear()
+            if (parsedContext != null) {
+                val activeCp = baseCodePoint
+                var leftCursorX = 0.0
+                var rightCp = activeCp
+                for (cp in parsedContext.left.asReversed()) {
+                    val nb = project.getGlyphByCodePoint(cp) ?: continue
+                    val kern = if (rightCp != null) {
+                        ScriptShaper.kernValueForPair(cp, rightCp, project, contextClasses)
+                    } else 0.0
+                    leftCursorX -= nb.advanceWidth + kern
+                    val nbX = leftCursorX
+                    if (nb.shapes.isNotEmpty()) {
+                        val cachedNb = vm.pathCache.get(nb.id, vm.revision, nb, project)
+                        withTransform({
+                            translate(panX, panY)
+                            scale(zoom, -zoom, Offset.Zero)
+                            translate(nbX.toFloat(), 0f)
+                        }) {
+                            drawPath(cachedNb.path, color = inkColor.copy(alpha = 0.28f))
+                        }
+                        val minNbX = min(nbX, nbX + nb.advanceWidth)
+                        val maxNbX = max(nbX, nbX + nb.advanceWidth)
+                        val tl = fontToScreen(Vec2(minNbX, font.ascent.toDouble()))
+                        val br = fontToScreen(Vec2(maxNbX, font.descent.toDouble()))
+                        neighborHitRects.add(
+                            nb.id to Rect(
+                                left = min(tl.x, br.x),
+                                top = min(tl.y, br.y),
+                                right = max(tl.x, br.x),
+                                bottom = max(tl.y, br.y)
+                            )
+                        )
+                    }
+                    rightCp = cp
+                }
+
+                var rightCursorX = glyph.advanceWidth
+                var leftCp = activeCp
+                for (cp in parsedContext.right) {
+                    val nb = project.getGlyphByCodePoint(cp) ?: continue
+                    val kern = if (leftCp != null) {
+                        ScriptShaper.kernValueForPair(leftCp, cp, project, contextClasses)
+                    } else 0.0
+                    rightCursorX += kern
+                    val nbX = rightCursorX
+                    if (nb.shapes.isNotEmpty()) {
+                        val cachedNb = vm.pathCache.get(nb.id, vm.revision, nb, project)
+                        withTransform({
+                            translate(panX, panY)
+                            scale(zoom, -zoom, Offset.Zero)
+                            translate(nbX.toFloat(), 0f)
+                        }) {
+                            drawPath(cachedNb.path, color = inkColor.copy(alpha = 0.28f))
+                        }
+                        val minNbX = min(nbX, nbX + nb.advanceWidth)
+                        val maxNbX = max(nbX, nbX + nb.advanceWidth)
+                        val tl = fontToScreen(Vec2(minNbX, font.ascent.toDouble()))
+                        val br = fontToScreen(Vec2(maxNbX, font.descent.toDouble()))
+                        neighborHitRects.add(
+                            nb.id to Rect(
+                                left = min(tl.x, br.x),
+                                top = min(tl.y, br.y),
+                                right = max(tl.x, br.x),
+                                bottom = max(tl.y, br.y)
+                            )
+                        )
+                    }
+                    rightCursorX += nb.advanceWidth
+                    leftCp = cp
+                }
+            }
+
+            // Main glyph shapes (resolving ComponentInstanceData & respecting open paths!)
+            val resolvedPaths = ShapeResolver.resolvePaths(glyph, project)
+            val hasOpenPaths = resolvedPaths.any { !it.isClosed }
+            if (!hasOpenPaths) {
+                val cached = vm.pathCache.get(glyph.id, vm.revision, glyph, project)
+                withTransform({
+                    translate(panX, panY)
+                    scale(zoom, -zoom, Offset.Zero)
+                }) {
+                    if (project.settings.app.canvasDisplayModeFilled) {
+                        drawPath(cached.path, color = inkColor.copy(alpha = 0.9f))
+                    } else {
+                        drawPath(cached.path, color = inkColor, style = Stroke(width = 2.4f / zoom))
+                    }
+                }
+            } else {
+                val closedCompound = Path()
+                val openCompound = Path()
+                for (rp in resolvedPaths) {
+                    val target = if (rp.isClosed) closedCompound else openCompound
+                    target.addPath(GlyphPathCache.buildSinglePath(rp))
+                }
+                withTransform({
+                    translate(panX, panY)
+                    scale(zoom, -zoom, Offset.Zero)
+                }) {
+                    if (project.settings.app.canvasDisplayModeFilled) {
+                        drawPath(closedCompound, color = inkColor.copy(alpha = 0.9f))
+                    } else {
+                        drawPath(closedCompound, color = inkColor, style = Stroke(width = 2.4f / zoom))
+                    }
+                    drawPath(
+                        openCompound,
+                        color = inkColor.copy(alpha = 0.92f),
+                        style = Stroke(width = 3.0f / zoom, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
                 }
             }
 
@@ -1264,7 +1998,8 @@ fun DrawStudioScreen(
                             val haloW = 3.0f * densityPx
                             val minSegPx = (22f * densityPx).toDouble()
                             val candidates = mutableListOf<Triple<Double, Vec2, Vec2>>()
-                            for (i in pts.indices) {
+                            val segCount = if (shape.isClosed) pts.size else pts.size - 1
+                            for (i in 0 until segCount) {
                                 val a = pts[i]
                                 val b = pts[(i + 1) % pts.size]
                                 val p0 = Vec2(a.p.coord.x, a.p.coord.y)
@@ -1320,9 +2055,18 @@ fun DrawStudioScreen(
                                 )
                                 drawPath(arrowPath, color = dirTint)
                             }
-                            val sp0 = fontToScreen(Vec2(pts[0].p.coord.x, pts[0].p.coord.y))
-                            drawCircle(boardBg, radius = 8.5f * densityPx, center = sp0, style = Stroke(3.6f * densityPx))
-                            drawCircle(dirTint, radius = 8.5f * densityPx, center = sp0, style = Stroke(2.0f * densityPx))
+                            if (shape.isClosed) {
+                                val sp0 = fontToScreen(Vec2(pts[0].p.coord.x, pts[0].p.coord.y))
+                                drawCircle(boardBg, radius = 8.5f * densityPx, center = sp0, style = Stroke(3.6f * densityPx))
+                                drawCircle(dirTint, radius = 8.5f * densityPx, center = sp0, style = Stroke(2.0f * densityPx))
+                            } else {
+                                val spStart = fontToScreen(Vec2(pts.first().p.coord.x, pts.first().p.coord.y))
+                                val spEnd = fontToScreen(Vec2(pts.last().p.coord.x, pts.last().p.coord.y))
+                                for (ep in listOf(spStart, spEnd)) {
+                                    drawCircle(boardBg, radius = 7.0f * densityPx, center = ep)
+                                    drawCircle(dirTint, radius = 7.0f * densityPx, center = ep, style = Stroke(2.2f * densityPx))
+                                }
+                            }
                         }
                     }
                     if (activeTool == DrawTool.NODE && !shape.locked) {
@@ -1370,16 +2114,109 @@ fun DrawStudioScreen(
                 }
             }
 
-            // Live Pen preview polyline
-            if (penPoints.isNotEmpty()) {
-                for (i in 0 until penPoints.size) {
-                    val sp = fontToScreen(Vec2(penPoints[i].p.coord.x, penPoints[i].p.coord.y))
-                    if (i > 0) {
-                        val prev = fontToScreen(Vec2(penPoints[i - 1].p.coord.x, penPoints[i - 1].p.coord.y))
-                        drawLine(accentColor, prev, sp, strokeWidth = 2.6f)
+            // Live Pen preview (cubic Bézier segments + pulled handles + close-target ring)
+            val allPenPts = buildList {
+                addAll(penPoints)
+                penPreviewNode?.let(::add)
+            }
+            if (allPenPts.isNotEmpty()) {
+                val previewPath = Path()
+                val firstPt = fontToScreen(Vec2(allPenPts[0].p.coord.x, allPenPts[0].p.coord.y))
+                previewPath.moveTo(firstPt.x, firstPt.y)
+                for (i in 0 until allPenPts.size - 1) {
+                    val a = allPenPts[i]
+                    val b = allPenPts[i + 1]
+                    val sb = fontToScreen(Vec2(b.p.coord.x, b.p.coord.y))
+                    if (!a.h2.use && !b.h1.use) {
+                        previewPath.lineTo(sb.x, sb.y)
+                    } else {
+                        val c1 = fontToScreen(Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord)))
+                        val c2 = fontToScreen(Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord)))
+                        previewPath.cubicTo(c1.x, c1.y, c2.x, c2.y, sb.x, sb.y)
                     }
-                    drawCircle(boardBg, radius = 8f, center = sp)
-                    drawCircle(accentColor, radius = 8f, center = sp, style = Stroke(2.6f))
+                }
+                if (allPenPts.size >= 2) {
+                    drawPath(previewPath, color = accentColor, style = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                }
+                allPenPts.forEachIndexed { idx, node ->
+                    val sp = fontToScreen(Vec2(node.p.coord.x, node.p.coord.y))
+                    if (node.h1.use) {
+                        val sh1 = fontToScreen(Vec2(node.h1.coord.x, node.h1.coord.y))
+                        drawLine(accentColor.copy(alpha = 0.6f), sp, sh1, strokeWidth = 1.8f)
+                        drawCircle(boardBg, radius = 5.5f, center = sh1)
+                        drawCircle(accentColor, radius = 5.5f, center = sh1, style = Stroke(2f))
+                    }
+                    if (node.h2.use) {
+                        val sh2 = fontToScreen(Vec2(node.h2.coord.x, node.h2.coord.y))
+                        drawLine(accentColor.copy(alpha = 0.6f), sp, sh2, strokeWidth = 1.8f)
+                        drawCircle(boardBg, radius = 5.5f, center = sh2)
+                        drawCircle(accentColor, radius = 5.5f, center = sh2, style = Stroke(2f))
+                    }
+                    if (idx == 0 && penPoints.size >= 2) {
+                        drawCircle(accentColor.copy(alpha = 0.22f), radius = 16f, center = sp)
+                    }
+                    if (node.type == "corner") {
+                        drawRect(color = boardBg, topLeft = sp - Offset(7f, 7f), size = Size(14f, 14f))
+                        drawRect(color = accentColor, topLeft = sp - Offset(7f, 7f), size = Size(14f, 14f), style = Stroke(2.4f))
+                    } else {
+                        drawCircle(boardBg, radius = 8f, center = sp)
+                        drawCircle(accentColor, radius = 8f, center = sp, style = Stroke(2.6f))
+                    }
+                }
+            }
+
+            // Live Knife cut line + intersection preview dots
+            val kA = knifeStartFont
+            val kB = knifeEndFont
+            if (kA != null && kB != null && kA.distanceTo(kB) > 1e-3) {
+                val sa = fontToScreen(kA)
+                val sb = fontToScreen(kB)
+                val knifeColor = if (isDarkBoard) Color(0xFFF87171) else Color(0xFFDC2626)
+                drawLine(
+                    color = knifeColor,
+                    start = sa,
+                    end = sb,
+                    strokeWidth = 2.8f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f)),
+                    cap = StrokeCap.Round
+                )
+                drawCircle(boardBg, radius = 6f, center = sa)
+                drawCircle(knifeColor, radius = 6f, center = sa, style = Stroke(2.2f))
+                drawCircle(boardBg, radius = 6f, center = sb)
+                drawCircle(knifeColor, radius = 6f, center = sb, style = Stroke(2.2f))
+                val selectedClosed = selectedShapeIndices.filter { idx ->
+                    val p = glyph.shapes.getOrNull(idx) as? PathData
+                    p != null && p.visible && !p.locked && p.isClosed && p.pathPoints.size >= 3
+                }
+                val targets = if (selectedClosed.isNotEmpty()) {
+                    selectedClosed.map { glyph.shapes[it] as PathData }
+                } else {
+                    glyph.shapes.filterIsInstance<PathData>().filter { it.visible && !it.locked && it.isClosed && it.pathPoints.size >= 3 }
+                }
+                targets.forEach { target ->
+                    OutlineOps.linePathIntersections(target, kA, kB).forEach { (segIdx, t) ->
+                        val hp = fontToScreen(evalPathPoint(target, segIdx, t))
+                        drawCircle(boardBg, radius = 7.5f, center = hp)
+                        drawCircle(knifeColor, radius = 5.0f, center = hp)
+                    }
+                }
+            }
+
+            // Live Ruler measurement line + delta legs
+            val rA = rulerStartFont
+            val rB = rulerEndFont
+            if (rA != null && rB != null) {
+                val sa = fontToScreen(rA)
+                val sb = fontToScreen(rB)
+                val sc = fontToScreen(Vec2(rB.x, rA.y))
+                val rulerColor = if (isDarkBoard) Color(0xFF38BDF8) else Color(0xFF0284C7)
+                val deltaDash = PathEffect.dashPathEffect(floatArrayOf(7f, 7f))
+                drawLine(rulerColor.copy(alpha = 0.45f), sa, sc, strokeWidth = 1.6f, pathEffect = deltaDash)
+                drawLine(rulerColor.copy(alpha = 0.45f), sc, sb, strokeWidth = 1.6f, pathEffect = deltaDash)
+                drawLine(rulerColor, sa, sb, strokeWidth = 2.6f, cap = StrokeCap.Round)
+                for (ep in listOf(sa, sb)) {
+                    drawCircle(boardBg, radius = 7f, center = ep)
+                    drawCircle(rulerColor, radius = 7f, center = ep, style = Stroke(2.4f))
                 }
             }
 
@@ -1475,7 +2312,8 @@ fun DrawStudioScreen(
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val magZoom = zoom * 2.1f
-                        val cached = vm.pathCache.get(glyph.id, vm.revision, glyph, project)
+                        val lResolved = ShapeResolver.resolvePaths(glyph, project)
+                        val lOpen = lResolved.any { !it.isClosed }
                         withTransform({
                             translate(
                                 size.width * 0.5f - (loupeFont.x * magZoom).toFloat(),
@@ -1483,7 +2321,19 @@ fun DrawStudioScreen(
                             )
                             scale(magZoom, -magZoom, Offset.Zero)
                         }) {
-                            drawPath(cached.path, color = inkColor.copy(alpha = 0.85f))
+                            if (!lOpen) {
+                                val cached = vm.pathCache.get(glyph.id, vm.revision, glyph, project)
+                                drawPath(cached.path, color = inkColor.copy(alpha = 0.85f))
+                            } else {
+                                lResolved.forEach { rp ->
+                                    val sp = GlyphPathCache.buildSinglePath(rp)
+                                    if (rp.isClosed) {
+                                        drawPath(sp, color = inkColor.copy(alpha = 0.85f))
+                                    } else {
+                                        drawPath(sp, color = inkColor.copy(alpha = 0.9f), style = Stroke(width = 3.0f / magZoom, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                                    }
+                                }
+                            }
                         }
                         drawLine(accentColor.copy(alpha = 0.5f), Offset(size.width * 0.5f, 0f), Offset(size.width * 0.5f, size.height), 1.4f)
                         drawLine(accentColor.copy(alpha = 0.5f), Offset(0f, size.height * 0.5f), Offset(size.width, size.height * 0.5f), 1.4f)
@@ -1580,6 +2430,72 @@ fun DrawStudioScreen(
             onOpenGuide = { vm.openTutorial(1) }
         )
 
+        // Floating in-context preset strip
+        AnimatedVisibility(visible = showContextBar, enter = fadeIn(), exit = fadeOut()) {
+            val presets = listOf("Off" to "", "nn[x]nn" to "nn[x]nn", "HH[x]HH" to "HH[x]HH", "oo[x]oo" to "oo[x]oo")
+            val isCustomActive = contextPattern.isNotBlank() && presets.none { it.second == contextPattern }
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                tonalElevation = 4.dp,
+                shadowElevation = 3.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    presets.forEach { (label, pat) ->
+                        val active = if (pat.isEmpty()) contextPattern.isBlank() else contextPattern == pat
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (active) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    contextPattern = pat
+                                    if (pat.isEmpty()) {
+                                        neighborHitRects.clear()
+                                        lastNeighborTapId = null
+                                    }
+                                }
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (isCustomActive) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceContainerLowest,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { showCustomContextDialog = true }
+                    ) {
+                        Text(
+                            text = if (isCustomActive) contextPattern.take(14) else "Custom",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isCustomActive) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isCustomActive) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         // Collapsible Glyph Filmstrip (all project glyphs — no 48-glyph cap!)
         AnimatedVisibility(visible = showFilmstrip, enter = fadeIn(), exit = fadeOut()) {
             val neighborIds = remember(vm.revision) {
@@ -1675,10 +2591,28 @@ fun DrawStudioScreen(
                 val p = glyph.shapes.getOrNull(sIdx) as? PathData
                 p != null && p.visible && !p.locked && pIdx in p.pathPoints.indices
             }
-            if (selNode != null && activeTool == DrawTool.NODE && validMultiNodes.size > 1) {
+            if (activeTool == DrawTool.NODE && showCornerRoundPanel) {
+                CornerRoundPanel(
+                    cornerCount = cornerRoundNodeIndices.size,
+                    spec = cornerRoundSpec,
+                    onSpecChange = { previewCornerRound(it) },
+                    onCancel = { cancelCornerRound() },
+                    onApply = { applyCornerRound() }
+                )
+            } else if (selNode != null && activeTool == DrawTool.NODE && validMultiNodes.size > 1) {
                 val multiNodePoints = validMultiNodes.mapNotNull { (sIdx, pIdx) ->
                     (glyph.shapes.getOrNull(sIdx) as? PathData)?.pathPoints?.getOrNull(pIdx)?.p?.coord
                 }
+                val multiCornerShape = validMultiNodes.map { it.first }.distinct().singleOrNull()
+                val multiCornerIndices = if (multiCornerShape != null) {
+                    val p = glyph.shapes.getOrNull(multiCornerShape) as? PathData
+                    if (p != null && p.visible && !p.locked && p.pathPoints.size >= 3) {
+                        validMultiNodes.map { it.second }.filter { idx ->
+                            val pt = p.pathPoints.getOrNull(idx)
+                            pt != null && pt.type == "corner" && (p.isClosed || idx in 1 until p.pathPoints.lastIndex)
+                        }.toSet()
+                    } else emptySet()
+                } else emptySet()
                 val mnMinX = multiNodePoints.minOfOrNull { it.x }
                 val mnMinY = multiNodePoints.minOfOrNull { it.y }
                 fun shiftMultiNodes(dx: Double, dy: Double) {
@@ -1770,6 +2704,32 @@ fun DrawStudioScreen(
                                     )
                                 }
                             }
+                        }
+                        if (multiCornerShape != null && multiCornerIndices.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { openCornerRoundFor(multiCornerShape, multiCornerIndices) }
+                            ) {
+                                Text(
+                                    text = "Round",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                cleanupSelectedOnly = true
+                                showCleanupDialog = true
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(StudioIcons.Cleanup, contentDescription = "Clean up path", modifier = Modifier.size(20.dp))
                         }
                         Box(
                             modifier = Modifier
@@ -1917,6 +2877,35 @@ fun DrawStudioScreen(
                                     }
                                 }
                             }
+                            val canRoundSingle = pt.type == "corner" &&
+                                path.pathPoints.size >= 3 &&
+                                (path.isClosed || selNode.pointIndex in 1 until path.pathPoints.lastIndex)
+                            if (canRoundSingle) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { openCornerRoundFor(selNode.shapeIndex, setOf(selNode.pointIndex)) }
+                                ) {
+                                    Text(
+                                        text = "Round",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    cleanupSelectedOnly = true
+                                    showCleanupDialog = true
+                                },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(StudioIcons.Cleanup, contentDescription = "Clean up path", modifier = Modifier.size(20.dp))
+                            }
                             Box(
                                 modifier = Modifier
                                     .width(1.dp)
@@ -1990,7 +2979,41 @@ fun DrawStudioScreen(
                         )
                     }
                     AnimatedVisibility(
-                        visible = showCoordPad && !showResizePanel && !showRotatePanel,
+                        visible = showExpandPanel,
+                        enter = slideInVertically { it / 2 } + fadeIn(),
+                        exit = slideOutVertically { it / 2 } + fadeOut()
+                    ) {
+                        ExpandStrokePanel(
+                            spec = expandSpec,
+                            onSpecChange = { previewExpand(it) },
+                            onReset = { previewExpand(ExpandStrokeSpec()) },
+                            onCancel = { cancelExpand() },
+                            onApply = { applyExpand() }
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = showBooleanBar && activeIndices.size >= 2,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        BooleanPopoverRow(
+                            onApply = { mode -> applyBoolean(mode) },
+                            onDismiss = { showBooleanBar = false }
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = showAlignBar && activeIndices.size >= 2,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        AlignBarRow(
+                            onAlign = { mode -> applyAlign(mode) },
+                            onDismiss = { showAlignBar = false },
+                            canDistribute = activeIndices.size >= 3
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = showCoordPad && !showResizePanel && !showRotatePanel && !showExpandPanel && !showBooleanBar && !showAlignBar,
                         enter = slideInVertically { it / 2 } + fadeIn(),
                         exit = slideOutVertically { it / 2 } + fadeOut()
                     ) {
@@ -2130,8 +3153,9 @@ fun DrawStudioScreen(
                             item {
                                 IconButton(
                                     onClick = {
-                                        if (showResizePanel) applyResize()
-                                        if (showRotatePanel) applyRotate()
+                                        commitActiveTransformPanels()
+                                        showBooleanBar = false
+                                        showAlignBar = false
                                         val latest = vm.currentProject?.getItem(itemId) ?: glyph
                                         val shapes = latest.shapes.toMutableList()
                                         activeIndices.forEach { i ->
@@ -2149,8 +3173,9 @@ fun DrawStudioScreen(
                             item {
                                 IconButton(
                                     onClick = {
-                                        if (showResizePanel) applyResize()
-                                        if (showRotatePanel) applyRotate()
+                                        commitActiveTransformPanels()
+                                        showBooleanBar = false
+                                        showAlignBar = false
                                         val latest = vm.currentProject?.getItem(itemId) ?: glyph
                                         val shapes = latest.shapes.toMutableList()
                                         activeIndices.forEach { i ->
@@ -2185,8 +3210,9 @@ fun DrawStudioScreen(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(50))
                                         .clickable {
-                                            if (showResizePanel) applyResize()
-                                            if (showRotatePanel) applyRotate()
+                                            commitActiveTransformPanels()
+                                            showBooleanBar = false
+                                            showAlignBar = false
                                             val latest = vm.currentProject?.getItem(itemId) ?: glyph
                                             val shapes = latest.shapes.toMutableList()
                                             activeIndices.forEach { i ->
@@ -2269,11 +3295,124 @@ fun DrawStudioScreen(
                                     }
                                 }
                             }
+                            if (activeIndices.size >= 2) {
+                                item {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (showBooleanBar) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                val next = !showBooleanBar
+                                                if (next) {
+                                                    commitActiveTransformPanels()
+                                                    showAlignBar = false
+                                                    showCoordPad = false
+                                                }
+                                                showBooleanBar = next
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                StudioIcons.BooleanUnion,
+                                                contentDescription = "Boolean ops",
+                                                tint = if (showBooleanBar) MaterialTheme.colorScheme.onPrimary
+                                                else MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(21.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                item {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (showAlignBar) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                val next = !showAlignBar
+                                                if (next) {
+                                                    commitActiveTransformPanels()
+                                                    showBooleanBar = false
+                                                    showCoordPad = false
+                                                }
+                                                showAlignBar = next
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                StudioIcons.AlignLeft,
+                                                contentDescription = "Align and distribute",
+                                                tint = if (showAlignBar) MaterialTheme.colorScheme.onPrimary
+                                                else MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(21.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            val canJoinTwoOpen = activeIndices.size == 2 && activeIndices.all { idx ->
+                                val sh = glyph.shapes.getOrNull(idx)
+                                sh is PathData && sh.visible && !sh.locked && !sh.isClosed
+                            }
+                            if (canJoinTwoOpen) {
+                                item {
+                                    IconButton(
+                                        onClick = { joinSelectedOpenPaths() },
+                                        modifier = Modifier.size(38.dp)
+                                    ) {
+                                        Icon(StudioIcons.JoinPaths, contentDescription = "Join open paths", modifier = Modifier.size(21.dp))
+                                    }
+                                }
+                            }
+                            val hasSelectedEditablePath = activeIndices.any { idx ->
+                                val sh = glyph.shapes.getOrNull(idx)
+                                sh is PathData && sh.visible && !sh.locked && sh.pathPoints.size >= 2
+                            }
+                            if (hasSelectedEditablePath) {
+                                item {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (showExpandPanel) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                if (showExpandPanel) cancelExpand()
+                                                else openExpandFor(activeIndices.toSet())
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                StudioIcons.ExpandStroke,
+                                                contentDescription = "Expand stroke",
+                                                tint = if (showExpandPanel) MaterialTheme.colorScheme.onPrimary
+                                                else MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(21.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                item {
+                                    IconButton(
+                                        onClick = {
+                                            cleanupSelectedOnly = true
+                                            showCleanupDialog = true
+                                        },
+                                        modifier = Modifier.size(38.dp)
+                                    ) {
+                                        Icon(StudioIcons.Cleanup, contentDescription = "Clean up selected paths", modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
                             item {
                                 IconButton(
                                     onClick = {
-                                        if (showResizePanel) applyResize()
-                                        if (showRotatePanel) applyRotate()
+                                        commitActiveTransformPanels()
+                                        showBooleanBar = false
+                                        showAlignBar = false
                                         val latest = vm.currentProject?.getItem(itemId) ?: glyph
                                         val validSel = activeIndices.mapNotNull { latest.shapes.getOrNull(it) }
                                         val dups = validSel.map { sh ->
@@ -2300,6 +3439,8 @@ fun DrawStudioScreen(
                                 IconButton(
                                     onClick = {
                                         commitActiveTransformPanels()
+                                        showBooleanBar = false
+                                        showAlignBar = false
                                         val latest = vm.currentProject?.getItem(itemId) ?: glyph
                                         val toDelete = activeIndices.filter { i ->
                                             val sh = latest.shapes.getOrNull(i)
@@ -2327,10 +3468,42 @@ fun DrawStudioScreen(
                     tonalElevation = 6.dp
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        if (penPoints.size >= 2) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { commitPenPath(closed = true) }
+                            ) {
+                                Text(
+                                    text = "Close",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.9f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { commitPenPath(closed = false) }
+                            ) {
+                                Text(
+                                    text = "Open",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { if (penPoints.isNotEmpty()) penPoints.removeAt(penPoints.lastIndex) },
                             modifier = Modifier.size(38.dp)
@@ -2338,12 +3511,21 @@ fun DrawStudioScreen(
                             Icon(StudioIcons.Undo, contentDescription = "Remove last point", modifier = Modifier.size(18.dp))
                         }
                         IconButton(
-                            onClick = { penPoints.clear() },
+                            onClick = {
+                                penPoints.clear()
+                                penPreviewNode = null
+                            },
                             modifier = Modifier.size(38.dp)
                         ) {
                             Icon(Icons.Default.Close, contentDescription = "Discard path", modifier = Modifier.size(18.dp))
                         }
                     }
+                }
+            } else if (activeTool == DrawTool.RULER) {
+                val rA = rulerStartFont
+                val rB = rulerEndFont
+                if (rA != null && rB != null) {
+                    RulerHudPill(a = rA, b = rB)
                 }
             } else if (activeTool == DrawTool.ANCHOR) {
                 val anchorNames = listOf("top", "bottom", "_top", "_bottom", "entry", "exit")
@@ -2541,6 +3723,24 @@ fun DrawStudioScreen(
                         ) {
                             Icon(StudioIcons.Redo, contentDescription = "Redo", modifier = Modifier.size(topIconSize))
                         }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (showContextBar) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            modifier = Modifier
+                                .size(topIconBtnSize)
+                                .clip(CircleShape)
+                                .clickable { showContextBar = !showContextBar }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    StudioIcons.ContextStrip,
+                                    contentDescription = "Context strip",
+                                    tint = if (showContextBar) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(topIconSize)
+                                )
+                            }
+                        }
                         if (baseCodePoint != null && baseCodePoint > 0 && (hasPosVariants || isRtlOrJoining)) {
                             IconButton(
                                 onClick = { showFormsToggle = !showFormsToggle },
@@ -2623,12 +3823,7 @@ fun DrawStudioScreen(
                                             modifier = Modifier
                                                 .size(railBtnSize)
                                                 .clip(if (active) CircleShape else RoundedCornerShape(12.dp))
-                                                .clickable {
-                                                    if (showResizePanel && tool != DrawTool.SELECT) applyResize()
-                                                    if (showRotatePanel && tool != DrawTool.SELECT) applyRotate()
-                                                    activeTool = tool
-                                                    toolHintText = tool.label
-                                                }
+                                                .clickable { selectTool(tool) }
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {
                                                 Icon(
@@ -2730,6 +3925,10 @@ fun DrawStudioScreen(
                                     selectedNodes = emptySet()
                                 },
                                 onOpenResize = { idx -> openResizeFor(setOf(idx)) },
+                                onOpenCleanup = {
+                                    cleanupSelectedOnly = false
+                                    showCleanupDialog = true
+                                },
                                 onClose = { showInspector = false },
                                 isCompact = isCompactLandscape
                             )
@@ -2802,6 +4001,24 @@ fun DrawStudioScreen(
                         ) {
                             Icon(StudioIcons.Redo, contentDescription = "Redo")
                         }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (showContextBar) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .clickable { showContextBar = !showContextBar }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    StudioIcons.ContextStrip,
+                                    contentDescription = "Context strip",
+                                    tint = if (showContextBar) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                        }
                         if (baseCodePoint != null && baseCodePoint > 0 && (hasPosVariants || isRtlOrJoining)) {
                             IconButton(onClick = { showFormsToggle = !showFormsToggle }) {
                                 Icon(
@@ -2842,42 +4059,49 @@ fun DrawStudioScreen(
                 val toolIconSize = if (compactWidth) 19.dp else 22.dp
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (compactWidth) 6.dp else 8.dp),
-                    modifier = Modifier.padding(horizontal = 4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (compactWidth) 6.dp else 8.dp, Alignment.CenterHorizontally),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
                 ) {
-                    StudioFloatingDock(expanded = true, vibrant = false) {
-                        DrawTool.entries.forEach { tool ->
-                            val active = tool == activeTool
-                            val toolBg by animateColorAsState(
-                                if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                animationSpec = StudioMotion.colorSpring,
-                                label = "toolBg"
-                            )
-                            val toolFg by animateColorAsState(
-                                if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                animationSpec = StudioMotion.colorSpring,
-                                label = "toolFg"
-                            )
-                            Surface(
-                                shape = if (active) CircleShape else RoundedCornerShape(12.dp),
-                                color = toolBg,
-                                modifier = Modifier
-                                    .size(toolBtnSize)
-                                    .clip(if (active) CircleShape else RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        if (showResizePanel && tool != DrawTool.SELECT) applyResize()
-                                        if (showRotatePanel && tool != DrawTool.SELECT) applyRotate()
-                                        activeTool = tool
-                                        toolHintText = tool.label
+                    StudioFloatingDock(
+                        expanded = true,
+                        vibrant = false,
+                        modifier = Modifier.weight(1f, fill = false)
+                    ) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            DrawTool.entries.forEach { tool ->
+                                val active = tool == activeTool
+                                val toolBg by animateColorAsState(
+                                    if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    animationSpec = StudioMotion.colorSpring,
+                                    label = "toolBg"
+                                )
+                                val toolFg by animateColorAsState(
+                                    if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    animationSpec = StudioMotion.colorSpring,
+                                    label = "toolFg"
+                                )
+                                Surface(
+                                    shape = if (active) CircleShape else RoundedCornerShape(12.dp),
+                                    color = toolBg,
+                                    modifier = Modifier
+                                        .size(toolBtnSize)
+                                        .clip(if (active) CircleShape else RoundedCornerShape(12.dp))
+                                        .clickable { selectTool(tool) }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = tool.icon,
+                                            contentDescription = tool.label,
+                                            tint = toolFg,
+                                            modifier = Modifier.size(toolIconSize)
+                                        )
                                     }
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = tool.icon,
-                                        contentDescription = tool.label,
-                                        tint = toolFg,
-                                        modifier = Modifier.size(toolIconSize)
-                                    )
                                 }
                             }
                         }
@@ -2924,6 +4148,11 @@ fun DrawStudioScreen(
                 onOpenResize = { idx ->
                     showInspector = false
                     openResizeFor(setOf(idx))
+                },
+                onOpenCleanup = {
+                    showInspector = false
+                    cleanupSelectedOnly = false
+                    showCleanupDialog = true
                 },
                 onClose = null
             )
@@ -2995,6 +4224,57 @@ fun DrawStudioScreen(
             }
         )
     }
+
+    if (showCustomContextDialog) {
+        var draft by remember(contextPattern) { mutableStateOf(contextPattern.ifBlank { "nn[x]nn" }) }
+        AlertDialog(
+            onDismissRequest = { showCustomContextDialog = false },
+            title = { Text("Context pattern") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        label = { Text("Pattern") },
+                        placeholder = { Text("nn[x]nn") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "Use [x] to mark the active glyph.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val next = draft.trim()
+                    contextPattern = next
+                    if (next.isEmpty()) {
+                        neighborHitRects.clear()
+                        lastNeighborTapId = null
+                    }
+                    showCustomContextDialog = false
+                }) { Text("Apply") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomContextDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showCleanupDialog) {
+        CleanupDialog(
+            title = if (cleanupSelectedOnly) "Clean up selected" else "Clean up glyph",
+            onRunExtrema = { runCleanup("extrema", cleanupSelectedOnly) },
+            onRunDirection = { runCleanup("direction", cleanupSelectedOnly) },
+            onRunSimplify = { runCleanup("simplify", cleanupSelectedOnly) },
+            onRunRoundInt = { runCleanup("round", cleanupSelectedOnly) },
+            onRunAll = { runCleanup("all", cleanupSelectedOnly) },
+            onDismiss = { showCleanupDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -3008,6 +4288,7 @@ private fun InspectorPanelContent(
     selectedShapeIdx: Int?,
     onSelectShape: (Int?) -> Unit,
     onOpenResize: (Int) -> Unit,
+    onOpenCleanup: () -> Unit,
     onClose: (() -> Unit)?,
     isCompact: Boolean = false
 ) {
@@ -3049,28 +4330,201 @@ private fun InspectorPanelContent(
         when (inspectorTab) {
             0 -> {
                 val defaultAdv = font.resolvedDefaultAdvanceWidth()
-                val glyphBounds = remember(glyph.id, glyph.shapes, vm.revision) {
-                    BezierMath.glyphBounds(glyph, project)
+                val lsbValue = remember(glyph.id, glyph.shapes, glyph.advanceWidth, vm.revision) {
+                    MetricsOps.computeLsb(glyph, project)
                 }
+                val rsbValue = remember(glyph.id, glyph.shapes, glyph.advanceWidth, vm.revision) {
+                    MetricsOps.computeRsb(glyph, project)
+                }
+                val parsedLsbLink = remember(glyph.lsbLink) { MetricsOps.parseSidebearingLink(glyph.lsbLink) }
+                val parsedRsbLink = remember(glyph.rsbLink) { MetricsOps.parseSidebearingLink(glyph.rsbLink) }
                 var width by remember(glyph.advanceWidth) { mutableDoubleStateOf(glyph.advanceWidth) }
                 var showWidthDialog by remember { mutableStateOf(false) }
+                var showLsbDialog by remember { mutableStateOf(false) }
+                var showRsbDialog by remember { mutableStateOf(false) }
+                var linkDialogIsLsb by remember { mutableStateOf<Boolean?>(null) }
                 val sliderMin = minOf(-font.upm * 0.5f, width.toFloat())
                 val sliderMax = maxOf(font.upm * 1.5f, defaultAdv.toFloat() * 1.5f, width.toFloat())
+
+                // 3-column metrics strip: LSB | RSB | Advance (each >= 48dp touch height)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (parsedLsbLink != null) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                        else MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { showLsbDialog = true }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                "LSB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (parsedLsbLink != null) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                            Text(
+                                lsbValue?.roundToInt()?.toString() ?: "—",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (parsedLsbLink != null) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (parsedRsbLink != null) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                        else MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { showRsbDialog = true }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                "RSB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (parsedRsbLink != null) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                            Text(
+                                rsbValue?.roundToInt()?.toString() ?: "—",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (parsedRsbLink != null) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { showWidthDialog = true }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                "Advance",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                maxLines = 1
+                            )
+                            Text(
+                                width.roundToInt().toString(),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                // Sidebearing link chips for LSB and RSB
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                ) {
+                    val lsbLinked = parsedLsbLink != null
+                    val rsbLinked = parsedRsbLink != null
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (lsbLinked) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(50))
+                            .clickable { linkDialogIsLsb = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                StudioIcons.LinkIcon,
+                                contentDescription = "Link LSB",
+                                tint = if (lsbLinked) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = formatSidebearingLinkBadge(glyph.lsbLink, project, "Link LSB"),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (lsbLinked) FontWeight.Bold else FontWeight.Medium,
+                                color = if (lsbLinked) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (rsbLinked) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(50))
+                            .clickable { linkDialogIsLsb = false }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                StudioIcons.LinkIcon,
+                                contentDescription = "Link RSB",
+                                tint = if (rsbLinked) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = formatSidebearingLinkBadge(glyph.rsbLink, project, "Link RSB"),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (rsbLinked) FontWeight.Bold else FontWeight.Medium,
+                                color = if (rsbLinked) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text("Width", style = MaterialTheme.typography.labelMedium)
-                        val lsbTxt = glyphBounds?.let { it.minX.roundToInt().toString() } ?: "—"
-                        val rsbTxt = glyphBounds?.let { (width - it.maxX).roundToInt().toString() } ?: "—"
-                        Text(
-                            "LSB $lsbTxt · RSB $rsbTxt",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text("Width", style = MaterialTheme.typography.labelMedium)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -3115,7 +4569,11 @@ private fun InspectorPanelContent(
                     },
                     valueRange = sliderMin..sliderMax
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -3126,7 +4584,12 @@ private fun InspectorPanelContent(
                             vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = fit))
                         }
                     ) {
-                        Text("Auto width", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            "Auto width",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
                     }
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -3136,8 +4599,116 @@ private fun InspectorPanelContent(
                             vm.commitGlyphChange(itemId, glyph.copy(advanceWidth = defaultAdv))
                         }
                     ) {
-                        Text("Default (${defaultAdv.roundToInt()})", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            "Default (${defaultAdv.roundToInt()})",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
                     }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
+                            vm.applyAutoSpace(itemId)
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                StudioIcons.AutoSpace,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                "Auto-Space",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                if (showLsbDialog) {
+                    var txt by remember(lsbValue) { mutableStateOf(lsbValue?.roundToInt()?.toString().orEmpty()) }
+                    AlertDialog(
+                        onDismissRequest = { showLsbDialog = false },
+                        title = { Text("Left sidebearing (LSB)") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = txt,
+                                    onValueChange = { txt = it },
+                                    singleLine = true,
+                                    placeholder = { Text("0") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    if (lsbValue == null) "Draw outlines to apply LSB shifts."
+                                    else "Shifts outlines horizontally and keeps RSB constant.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                txt.trim().toDoubleOrNull()?.coerceIn(-32768.0, 32768.0)?.let { v ->
+                                    val updated = MetricsOps.applyLsb(glyph, v, project)
+                                    width = updated.advanceWidth
+                                    vm.commitGlyphChange(itemId, updated)
+                                }
+                                showLsbDialog = false
+                            }) { Text("Apply") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showLsbDialog = false }) { Text("Cancel") }
+                        }
+                    )
+                }
+                if (showRsbDialog) {
+                    var txt by remember(rsbValue) { mutableStateOf(rsbValue?.roundToInt()?.toString().orEmpty()) }
+                    AlertDialog(
+                        onDismissRequest = { showRsbDialog = false },
+                        title = { Text("Right sidebearing (RSB)") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = txt,
+                                    onValueChange = { txt = it },
+                                    singleLine = true,
+                                    placeholder = { Text("0") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    if (rsbValue == null) "Draw outlines to adjust RSB."
+                                    else "Updates advance width without shifting outlines.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                txt.trim().toDoubleOrNull()?.coerceIn(-32768.0, 32768.0)?.let { v ->
+                                    val updated = MetricsOps.applyRsb(glyph, v, project)
+                                    width = updated.advanceWidth
+                                    vm.commitGlyphChange(itemId, updated)
+                                }
+                                showRsbDialog = false
+                            }) { Text("Apply") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showRsbDialog = false }) { Text("Cancel") }
+                        }
+                    )
                 }
                 if (showWidthDialog) {
                     var txt by remember(width) { mutableStateOf(width.roundToInt().toString()) }
@@ -3165,6 +4736,24 @@ private fun InspectorPanelContent(
                         dismissButton = {
                             TextButton(onClick = { showWidthDialog = false }) { Text("Cancel") }
                         }
+                    )
+                }
+                val activeLinkSide = linkDialogIsLsb
+                if (activeLinkSide != null) {
+                    SidebearingLinkDialog(
+                        targetItemId = itemId,
+                        isLsb = activeLinkSide,
+                        currentLinkRaw = if (activeLinkSide) glyph.lsbLink else glyph.rsbLink,
+                        project = project,
+                        revision = vm.revision,
+                        pathCache = vm.pathCache,
+                        onApply = { srcId, offset ->
+                            vm.setSidebearingLink(itemId, activeLinkSide, srcId, offset)
+                        },
+                        onUnlink = {
+                            vm.setSidebearingLink(itemId, activeLinkSide, null, 0.0)
+                        },
+                        onDismiss = { linkDialogIsLsb = null }
                     )
                 }
                 if (itemId !in project.components) {
@@ -3215,6 +4804,35 @@ private fun InspectorPanelContent(
                 if (glyph.shapes.isEmpty()) {
                     Text("Empty — draw with Pen, Nib, Rect, or Oval.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
+                    val hasUnlockedPaths = glyph.shapes.any { it is PathData && it.visible && !it.locked }
+                    if (hasUnlockedPaths) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable(onClick = onOpenCleanup)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    StudioIcons.Cleanup,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    "Clean up glyph",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
                     val thumbTint = MaterialTheme.colorScheme.onSurface
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -3472,6 +5090,219 @@ private fun InspectorPanelContent(
             }
         }
     }
+}
+
+private fun formatSidebearingLinkBadge(
+    raw: String?,
+    project: com.glyphrstudio.mobile.core.model.GlyphrProject,
+    fallback: String
+): String {
+    val parsed = MetricsOps.parseSidebearingLink(raw) ?: return fallback
+    val src = project.getItem(parsed.sourceId)
+    val label = src?.displayChar?.takeIf { it.isNotBlank() }
+        ?: src?.hexLabel
+        ?: parsed.sourceId.removePrefix("glyph-")
+    val off = parsed.offset
+    val offStr = when {
+        abs(off) < 1e-4 -> ""
+        off == off.roundToInt().toDouble() -> {
+            val i = off.roundToInt()
+            if (i > 0) "+$i" else "$i"
+        }
+        else -> if (off > 0) "+${formatCoord(off)}" else formatCoord(off)
+    }
+    return "=$label$offStr"
+}
+
+@Composable
+private fun SidebearingLinkDialog(
+    targetItemId: String,
+    isLsb: Boolean,
+    currentLinkRaw: String?,
+    project: com.glyphrstudio.mobile.core.model.GlyphrProject,
+    revision: Long,
+    pathCache: GlyphPathCache,
+    onApply: (sourceId: String, offset: Double) -> Boolean,
+    onUnlink: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val parsed = remember(currentLinkRaw) { MetricsOps.parseSidebearingLink(currentLinkRaw) }
+    val font = project.settings.font
+    var query by remember { mutableStateOf("") }
+    var selectedSourceId by remember(currentLinkRaw) { mutableStateOf(parsed?.sourceId) }
+    var offsetText by remember(currentLinkRaw) {
+        mutableStateOf(parsed?.offset?.let { if (abs(it) < 1e-4) "0" else formatCoord(it) } ?: "0")
+    }
+    var cycleError by remember { mutableStateOf<String?>(null) }
+
+    val drawnItems = remember(revision, targetItemId) {
+        buildList {
+            addAll(project.glyphs.values.sortedBy { it.codePoint ?: Int.MAX_VALUE })
+            addAll(project.ligatures.values.sortedBy { it.id })
+            addAll(project.positionalAlternatives.values.sortedBy { it.id })
+            addAll(project.contextualAlternatives.values.sortedBy { it.id })
+        }.filter { it.id != targetItemId && it.shapes.isNotEmpty() }
+    }
+    val filteredItems = remember(drawnItems, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) drawnItems
+        else drawnItems.filter { g ->
+            g.displayChar.lowercase().contains(q) ||
+                g.hexLabel.lowercase().contains(q) ||
+                g.name.lowercase().contains(q) ||
+                g.id.lowercase().contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isLsb) "Link LSB" else "Link RSB") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search glyphs") },
+                    singleLine = true,
+                    trailingIcon = if (query.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { query = "" }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    } else null,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (filteredItems.isEmpty()) {
+                    Text(
+                        "No drawn glyphs match.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 56.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 196.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(filteredItems, key = { it.id }) { item ->
+                            val selected = item.id == selectedSourceId
+                            val label = item.displayChar.ifBlank { item.hexLabel.take(6) }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        selectedSourceId = item.id
+                                        cycleError = if (MetricsOps.wouldCreateSidebearingCycle(targetItemId, item.id, isLsb, project)) {
+                                            "Would create a circular link."
+                                        } else null
+                                    }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    GlyphThumbnail(
+                                        glyph = item,
+                                        revision = revision,
+                                        pathCache = pathCache,
+                                        upm = font.upm,
+                                        ascent = font.ascent,
+                                        descent = font.descent,
+                                        project = project,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                        else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = offsetText,
+                    onValueChange = { offsetText = it },
+                    label = { Text("Offset (-200..200)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(-20, -10, 0, 10, 20).forEach { preset ->
+                        val label = if (preset > 0) "+$preset" else "$preset"
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { offsetText = preset.toString() }
+                        ) {
+                            Text(
+                                label,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                if (cycleError != null) {
+                    Text(
+                        cycleError!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = selectedSourceId != null,
+                onClick = {
+                    val srcId = selectedSourceId ?: return@TextButton
+                    val off = (offsetText.trim().toDoubleOrNull() ?: 0.0).coerceIn(-200.0, 200.0)
+                    if (onApply(srcId, off)) {
+                        onDismiss()
+                    } else {
+                        cycleError = "Would create a circular link."
+                    }
+                }
+            ) { Text("Apply") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (parsed != null) {
+                    TextButton(onClick = {
+                        onUnlink()
+                        onDismiss()
+                    }) {
+                        Text("Unlink", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
 }
 
 private fun formatCoord(v: Double): String {
@@ -3993,40 +5824,112 @@ private fun hitTestPaths(paths: List<PathData>, pt: Vec2, edgeTol: Double): Bool
     for (path in paths) {
         val pts = path.pathPoints
         if (pts.size < 2) continue
+        val segCount = if (path.isClosed) pts.size else pts.size - 1
         val poly = ArrayList<Vec2>(pts.size * 8)
-        for (i in pts.indices) {
+        for (i in 0 until segCount) {
             val a = pts[i]
             val b = pts[(i + 1) % pts.size]
             val p0 = Vec2(a.p.coord.x, a.p.coord.y)
             val p3 = Vec2(b.p.coord.x, b.p.coord.y)
             if (!a.h2.use && !b.h1.use) {
                 poly.add(p0)
+                if (!path.isClosed && i == segCount - 1) poly.add(p3)
             } else {
                 val p1 = Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord))
                 val p2 = Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord))
                 for (s in 0 until 8) poly.add(BezierMath.evalCubic(p0, p1, p2, p3, s / 8.0))
+                if (!path.isClosed && i == segCount - 1) poly.add(p3)
             }
         }
         if (poly.size < 2) continue
-        var inside = false
-        var j = poly.lastIndex
-        for (i in poly.indices) {
-            val a = poly[i]
-            val b = poly[j]
-            // Point-to-segment distance check
-            val vx = b.x - a.x; val vy = b.y - a.y
-            val wx = pt.x - a.x; val wy = pt.y - a.y
-            val lenSq = vx * vx + vy * vy
-            val t = if (lenSq > 1e-8) ((wx * vx + wy * vy) / lenSq).coerceIn(0.0, 1.0) else 0.0
-            val px = a.x + t * vx; val py = a.y + t * vy
-            if (kotlin.math.hypot(pt.x - px, pt.y - py) <= edgeTol) return true
-            val crosses = (a.y > pt.y) != (b.y > pt.y)
-            if (crosses && pt.x < (b.x - a.x) * (pt.y - a.y) / ((b.y - a.y).takeIf { kotlin.math.abs(it) > 1e-9 } ?: 1e-9) + a.x) {
-                inside = !inside
+        if (path.isClosed) {
+            var inside = false
+            var j = poly.lastIndex
+            for (i in poly.indices) {
+                val a = poly[i]
+                val b = poly[j]
+                val vx = b.x - a.x; val vy = b.y - a.y
+                val wx = pt.x - a.x; val wy = pt.y - a.y
+                val lenSq = vx * vx + vy * vy
+                val t = if (lenSq > 1e-8) ((wx * vx + wy * vy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+                val px = a.x + t * vx; val py = a.y + t * vy
+                if (hypot(pt.x - px, pt.y - py) <= edgeTol) return true
+                val crosses = (a.y > pt.y) != (b.y > pt.y)
+                if (crosses && pt.x < (b.x - a.x) * (pt.y - a.y) / ((b.y - a.y).takeIf { abs(it) > 1e-9 } ?: 1e-9) + a.x) {
+                    inside = !inside
+                }
+                j = i
             }
-            j = i
+            if (inside) return true
+        } else {
+            for (i in 0 until poly.size - 1) {
+                val a = poly[i]
+                val b = poly[i + 1]
+                val vx = b.x - a.x; val vy = b.y - a.y
+                val wx = pt.x - a.x; val wy = pt.y - a.y
+                val lenSq = vx * vx + vy * vy
+                val t = if (lenSq > 1e-8) ((wx * vx + wy * vy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+                val px = a.x + t * vx; val py = a.y + t * vy
+                if (hypot(pt.x - px, pt.y - py) <= edgeTol) return true
+            }
         }
-        if (inside) return true
     }
     return false
+}
+
+private fun nearestSegmentOnPath(path: PathData, target: Vec2): SegmentHit? {
+    val pts = path.pathPoints
+    if (pts.size < 2) return null
+    val segCount = if (path.isClosed) pts.size else pts.size - 1
+    var bestDist = Double.POSITIVE_INFINITY
+    var bestIdx = 0
+    var bestT = 0.5
+    for (i in 0 until segCount) {
+        val a = pts[i]
+        val b = pts[(i + 1) % pts.size]
+        val p0 = Vec2(a.p.coord.x, a.p.coord.y)
+        val p3 = Vec2(b.p.coord.x, b.p.coord.y)
+        if (!a.h2.use && !b.h1.use) {
+            val dx = p3.x - p0.x
+            val dy = p3.y - p0.y
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq > 1e-8) (((target.x - p0.x) * dx + (target.y - p0.y) * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+            val d = target.distanceTo(Vec2(p0.x + dx * t, p0.y + dy * t))
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+                bestT = t
+            }
+        } else {
+            val p1 = Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord))
+            val p2 = Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord))
+            for (step in 1..23) {
+                val t = step / 24.0
+                val d = BezierMath.evalCubic(p0, p1, p2, p3, t).distanceTo(target)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestIdx = i
+                    bestT = t
+                }
+            }
+        }
+    }
+    return if (bestDist.isFinite()) SegmentHit(segmentIndex = bestIdx, t = bestT, distance = bestDist) else null
+}
+
+private fun evalPathPoint(path: PathData, segmentIndex: Int, t: Double): Vec2 {
+    val pts = path.pathPoints
+    val segCount = if (path.isClosed) pts.size else pts.size - 1
+    if (pts.size < 2 || segmentIndex !in 0 until segCount) return Vec2(0.0, 0.0)
+    val a = pts[segmentIndex]
+    val b = pts[(segmentIndex + 1) % pts.size]
+    val p0 = Vec2(a.p.coord.x, a.p.coord.y)
+    val p3 = Vec2(b.p.coord.x, b.p.coord.y)
+    return if (!a.h2.use && !b.h1.use) {
+        Vec2(p0.x + (p3.x - p0.x) * t, p0.y + (p3.y - p0.y) * t)
+    } else {
+        val p1 = Vec2(a.h2.effectiveX(a.p.coord), a.h2.effectiveY(a.p.coord))
+        val p2 = Vec2(b.h1.effectiveX(b.p.coord), b.h1.effectiveY(b.p.coord))
+        BezierMath.evalCubic(p0, p1, p2, p3, t)
+    }
 }

@@ -5,14 +5,16 @@ An Android font editor for building and editing OpenType fonts. Works with **Gly
 ## Features
 
 - Set UPM, ascent, descent, cap/x-height, default advance width, line gap, and overshoot when creating a font or later in Settings
-- Draw and edit glyphs with Move, Node, Pen, Nib, Rectangle, Oval, and Anchor tools
-- Box-select, zoom loupe, grid snapping, symmetry guides, linked components, and per-glyph joining types
-- Scale X/Y separately (with Keep Stroke Width), rotate, flip path direction (with colorblind-safe direction arrows), and tweak exact width / LSB / RSB
+- Draw and edit glyphs with Move, Node, Pen (tap for corner, drag to pull handles, open paths), Nib, Rectangle, Oval, Knife, Scissors, Ruler, and Anchor tools
+- Boolean operations (Union, Subtract, Intersect, Exclude), optional remove-overlap on export, expand stroke, join open paths, align/distribute, slant/rotate, corner rounding (fillet, chamfer, ink trap), and path cleanup
+- Two-finger tap undo, three-finger tap redo, box-select, zoom loupe, grid snapping, symmetry guides, linked components, and per-glyph joining types
+- Scale X/Y separately (with Keep Stroke Width), flip path direction (with colorblind-safe direction arrows), and edit advance width, LSB, and RSB with linked sidebearings and Auto-Space
+- In-context canvas strip (such as `nn[x]nn` or custom text) with live kerning and double-tap switching to neighboring glyphs
 - Negative advance widths for spacing and combining marks
 - Searchable Unicode blocks (including PUA) and custom hex ranges
 - Editable visual builders for ligatures, contextual rules, anchors, kerning, and custom classes, plus an optional raw `.fea` editor
 - Import and export `.ttf`, `.otf`, `.woff`, and `.gs2` files (including large fonts)
-- Preview text in LTR, RTL, and TTB in Type Lab with Canvas and HarfBuzz rendering
+- Type Lab with `Proof`, `Kern` (draggable strip with Class vs. Exception toggle), and `Waterfall` (12–144 pt with PNG/PDF export), plus OpenType feature toggles (`liga`, `dlig`, `calt`, `kern`, `mark`, `mkmk`, `curs`, `vert`, `ss01–ss20`, `cv01–cv99`) and lookup trace
 - Adaptive portrait and multi-pane landscape layouts, animations, and an interactive in-app guide
 - Material You dynamic colors, plus Cobalt, Paper, and OLED themes
 

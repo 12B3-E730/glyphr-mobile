@@ -931,4 +931,382 @@ object StudioIcons {
             lineTo(16.1f, 9.2f)
         }
     }
+
+    /** Angled craft knife blade and handle for slicing paths. */
+    val ToolKnife: ImageVector by lazy {
+        strokeIcon("ToolKnife", 2.0f) {
+            // Blade tapering sharply to bottom-left tip
+            moveTo(11.6f, 8.4f)
+            lineTo(5.2f, 14.8f)
+            lineTo(4.0f, 20.0f)
+            lineTo(9.2f, 18.8f)
+            lineTo(15.6f, 12.4f)
+            // Handle + ferrule band
+            moveTo(11.6f, 8.4f)
+            lineTo(16.6f, 3.4f)
+            lineTo(20.6f, 7.4f)
+            lineTo(15.6f, 12.4f)
+            close()
+            moveTo(13.8f, 6.2f)
+            lineTo(17.8f, 10.2f)
+        }
+    }
+
+    /** Crossing blades and dual handle rings for cutting contours open. */
+    val ToolScissors: ImageVector by lazy {
+        strokeIcon("ToolScissors", 2.0f) {
+            // Upper handle ring
+            moveTo(6.2f, 7.0f)
+            moveToRelative(-2.8f, 0f)
+            arcToRelative(2.8f, 2.8f, 0f, true, true, 5.6f, 0f)
+            arcToRelative(2.8f, 2.8f, 0f, true, true, -5.6f, 0f)
+            // Lower handle ring
+            moveTo(6.2f, 17.0f)
+            moveToRelative(-2.8f, 0f)
+            arcToRelative(2.8f, 2.8f, 0f, true, true, 5.6f, 0f)
+            arcToRelative(2.8f, 2.8f, 0f, true, true, -5.6f, 0f)
+            // Crossing blades
+            moveTo(8.3f, 8.9f)
+            lineTo(20.2f, 17.4f)
+            moveTo(8.3f, 15.1f)
+            lineTo(20.2f, 6.6f)
+        }
+    }
+
+    /** Diagonal drafting ruler with measurement ticks along its edge. */
+    val ToolRuler: ImageVector by lazy {
+        strokeIcon("ToolRuler", 2.0f) {
+            moveTo(16.0f, 3.4f)
+            lineTo(20.6f, 8.0f)
+            lineTo(8.0f, 20.6f)
+            lineTo(3.4f, 16.0f)
+            close()
+            // Tick marks along top-left edge
+            moveTo(12.85f, 6.55f)
+            lineTo(14.65f, 8.35f)
+            moveTo(9.7f, 9.7f)
+            lineTo(12.3f, 12.3f)
+            moveTo(6.55f, 12.85f)
+            lineTo(8.35f, 14.65f)
+        }
+    }
+
+    /** Boolean union: merged outer boundary of two overlapping squares. */
+    val BooleanUnion: ImageVector by lazy {
+        strokeIcon("BooleanUnion", 2.15f) {
+            moveTo(4f, 4f)
+            horizontalLineTo(14.5f)
+            verticalLineTo(9.5f)
+            horizontalLineTo(20f)
+            verticalLineTo(20f)
+            horizontalLineTo(9.5f)
+            verticalLineTo(14.5f)
+            horizontalLineTo(4f)
+            close()
+        }
+    }
+
+    /** Boolean subtract: filled back square minus front cutout outline. */
+    val BooleanSubtract: ImageVector by lazy {
+        buildIcon("BooleanSubtract") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(4f, 4f)
+                horizontalLineTo(14.5f)
+                verticalLineTo(9.5f)
+                horizontalLineTo(9.5f)
+                verticalLineTo(14.5f)
+                horizontalLineTo(4f)
+                close()
+            }
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 4f)
+                horizontalLineTo(14.5f)
+                verticalLineTo(9.5f)
+                horizontalLineTo(9.5f)
+                verticalLineTo(14.5f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(9.5f, 9.5f)
+                horizontalLineTo(20f)
+                verticalLineTo(20f)
+                horizontalLineTo(9.5f)
+                close()
+            }
+        }
+    }
+
+    /** Boolean intersect: overlapping squares with filled intersection region. */
+    val BooleanIntersect: ImageVector by lazy {
+        buildIcon("BooleanIntersect") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(9.5f, 9.5f)
+                horizontalLineTo(14.5f)
+                verticalLineTo(14.5f)
+                horizontalLineTo(9.5f)
+                close()
+            }
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 4f)
+                horizontalLineTo(14.5f)
+                verticalLineTo(14.5f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(9.5f, 9.5f)
+                horizontalLineTo(20f)
+                verticalLineTo(20f)
+                horizontalLineTo(9.5f)
+                close()
+            }
+        }
+    }
+
+    /** Boolean exclude: overlapping squares with outer non-overlapping wings filled. */
+    val BooleanExclude: ImageVector by lazy {
+        buildIcon("BooleanExclude") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(4f, 4f)
+                horizontalLineTo(14.5f)
+                verticalLineTo(9.5f)
+                horizontalLineTo(9.5f)
+                verticalLineTo(14.5f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(14.5f, 9.5f)
+                horizontalLineTo(20f)
+                verticalLineTo(20f)
+                horizontalLineTo(9.5f)
+                verticalLineTo(14.5f)
+                horizontalLineTo(14.5f)
+                close()
+            }
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 4f)
+                horizontalLineTo(14.5f)
+                verticalLineTo(14.5f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(9.5f, 9.5f)
+                horizontalLineTo(20f)
+                verticalLineTo(20f)
+                horizontalLineTo(9.5f)
+                close()
+            }
+        }
+    }
+
+    /** Angled broom icon for path cleanup and removing redundant nodes. */
+    val Cleanup: ImageVector by lazy {
+        strokeIcon("Cleanup", 2.0f) {
+            moveTo(16.8f, 3.2f)
+            lineTo(11.4f, 11.0f)
+            moveTo(7.8f, 8.8f)
+            lineTo(15.0f, 13.2f)
+            lineTo(13.8f, 15.2f)
+            lineTo(6.6f, 10.8f)
+            close()
+            moveTo(6.6f, 10.8f)
+            lineTo(3.5f, 17.2f)
+            lineTo(11.6f, 20.8f)
+            lineTo(13.8f, 15.2f)
+            moveTo(6.2f, 18.4f)
+            lineTo(9.0f, 12.3f)
+            moveTo(8.9f, 19.6f)
+            lineTo(11.4f, 13.8f)
+        }
+    }
+
+    /** Outlined stroke wall with dashed spine and outward expansion arrows. */
+    val ExpandStroke: ImageVector by lazy {
+        strokeIcon("ExpandStroke", 2.0f) {
+            // Expanded contour box
+            moveTo(8.5f, 4f)
+            horizontalLineTo(15.5f)
+            verticalLineTo(20f)
+            horizontalLineTo(8.5f)
+            close()
+            // Dashed original stroke centerline
+            moveTo(12f, 7f); verticalLineTo(8.8f)
+            moveTo(12f, 11.1f); verticalLineTo(12.9f)
+            moveTo(12f, 15.2f); verticalLineTo(17f)
+            // Left outward arrow
+            moveTo(6.0f, 12f); lineTo(3.2f, 12f)
+            moveTo(4.8f, 9.8f); lineTo(3.2f, 12f); lineTo(4.8f, 14.2f)
+            // Right outward arrow
+            moveTo(18.0f, 12f); lineTo(20.8f, 12f)
+            moveTo(19.2f, 9.8f); lineTo(20.8f, 12f); lineTo(19.2f, 14.2f)
+        }
+    }
+
+    /** Two open path arms merging at a square anchor with a downward join arrow. */
+    val JoinPaths: ImageVector by lazy {
+        strokeIcon("JoinPaths", 2.0f) {
+            // Downward join indicator arrow
+            moveTo(12f, 3.2f); verticalLineTo(7.4f)
+            moveTo(9.4f, 5.2f); lineTo(12f, 7.6f); lineTo(14.6f, 5.2f)
+            // Central anchor node
+            moveTo(9.5f, 9.5f)
+            horizontalLineTo(14.5f)
+            verticalLineTo(14.5f)
+            horizontalLineTo(9.5f)
+            close()
+            // Open wings entering node
+            moveTo(3.2f, 19.0f)
+            curveTo(4.2f, 14.0f, 6.8f, 12.2f, 9.4f, 12.0f)
+            moveTo(20.8f, 19.0f)
+            curveTo(19.8f, 14.0f, 17.2f, 12.2f, 14.6f, 12.0f)
+        }
+    }
+
+    /** Align left: vertical reference line on left with two flush horizontal bars. */
+    val AlignLeft: ImageVector by lazy {
+        strokeIcon("AlignLeft", 2.0f) {
+            moveTo(4f, 3.5f); verticalLineTo(20.5f)
+            moveTo(7.5f, 6.5f); horizontalLineTo(19.5f); verticalLineTo(10.5f); horizontalLineTo(7.5f); close()
+            moveTo(7.5f, 13.5f); horizontalLineTo(14.5f); verticalLineTo(17.5f); horizontalLineTo(7.5f); close()
+        }
+    }
+
+    /** Align horizontal center: center axis segments with two centered bars. */
+    val AlignCenterH: ImageVector by lazy {
+        strokeIcon("AlignCenterH", 2.0f) {
+            moveTo(12f, 3.5f); verticalLineTo(6.5f)
+            moveTo(12f, 10.5f); verticalLineTo(13.5f)
+            moveTo(12f, 17.5f); verticalLineTo(20.5f)
+            moveTo(5f, 6.5f); horizontalLineTo(19f); verticalLineTo(10.5f); horizontalLineTo(5f); close()
+            moveTo(7.5f, 13.5f); horizontalLineTo(16.5f); verticalLineTo(17.5f); horizontalLineTo(7.5f); close()
+        }
+    }
+
+    /** Align right: vertical reference line on right with two flush horizontal bars. */
+    val AlignRight: ImageVector by lazy {
+        strokeIcon("AlignRight", 2.0f) {
+            moveTo(20f, 3.5f); verticalLineTo(20.5f)
+            moveTo(4.5f, 6.5f); horizontalLineTo(16.5f); verticalLineTo(10.5f); horizontalLineTo(4.5f); close()
+            moveTo(9.5f, 13.5f); horizontalLineTo(16.5f); verticalLineTo(17.5f); horizontalLineTo(9.5f); close()
+        }
+    }
+
+    /** Align top: horizontal reference line on top with two flush vertical bars. */
+    val AlignTop: ImageVector by lazy {
+        strokeIcon("AlignTop", 2.0f) {
+            moveTo(3.5f, 4f); horizontalLineTo(20.5f)
+            moveTo(6.5f, 7.5f); horizontalLineTo(10.5f); verticalLineTo(19.5f); horizontalLineTo(6.5f); close()
+            moveTo(13.5f, 7.5f); horizontalLineTo(17.5f); verticalLineTo(14.5f); horizontalLineTo(13.5f); close()
+        }
+    }
+
+    /** Align vertical center: center axis segments with two centered vertical bars. */
+    val AlignCenterV: ImageVector by lazy {
+        strokeIcon("AlignCenterV", 2.0f) {
+            moveTo(3.5f, 12f); horizontalLineTo(6.5f)
+            moveTo(10.5f, 12f); horizontalLineTo(13.5f)
+            moveTo(17.5f, 12f); horizontalLineTo(20.5f)
+            moveTo(6.5f, 5f); horizontalLineTo(10.5f); verticalLineTo(19f); horizontalLineTo(6.5f); close()
+            moveTo(13.5f, 7.5f); horizontalLineTo(17.5f); verticalLineTo(16.5f); horizontalLineTo(13.5f); close()
+        }
+    }
+
+    /** Align bottom: horizontal reference line on bottom with two flush vertical bars. */
+    val AlignBottom: ImageVector by lazy {
+        strokeIcon("AlignBottom", 2.0f) {
+            moveTo(3.5f, 20f); horizontalLineTo(20.5f)
+            moveTo(6.5f, 4.5f); horizontalLineTo(10.5f); verticalLineTo(16.5f); horizontalLineTo(6.5f); close()
+            moveTo(13.5f, 9.5f); horizontalLineTo(17.5f); verticalLineTo(16.5f); horizontalLineTo(13.5f); close()
+        }
+    }
+
+    /** Distribute horizontally: outer vertical guides with centered vertical bar. */
+    val DistributeH: ImageVector by lazy {
+        strokeIcon("DistributeH", 2.0f) {
+            moveTo(4f, 4f); verticalLineTo(20f)
+            moveTo(20f, 4f); verticalLineTo(20f)
+            moveTo(9.5f, 7f); horizontalLineTo(14.5f); verticalLineTo(17f); horizontalLineTo(9.5f); close()
+        }
+    }
+
+    /** Distribute vertically: outer horizontal guides with centered horizontal bar. */
+    val DistributeV: ImageVector by lazy {
+        strokeIcon("DistributeV", 2.0f) {
+            moveTo(4f, 4f); horizontalLineTo(20f)
+            moveTo(4f, 20f); horizontalLineTo(20f)
+            moveTo(7f, 9.5f); horizontalLineTo(17f); verticalLineTo(14.5f); horizontalLineTo(7f); close()
+        }
+    }
+
+    /** Context editing strip: faint flanking ghost blocks around an active centered glyph frame. */
+    val ContextStrip: ImageVector by lazy {
+        buildIcon("ContextStrip") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(3f, 7.5f); horizontalLineTo(6.5f); verticalLineTo(16.5f); horizontalLineTo(3f)
+                moveTo(21f, 7.5f); horizontalLineTo(17.5f); verticalLineTo(16.5f); horizontalLineTo(21f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(9f, 5.5f)
+                horizontalLineTo(15f)
+                verticalLineTo(18.5f)
+                horizontalLineTo(9f)
+                close()
+            }
+        }
+    }
+
+    /** Auto-space: inward sidebearing arrows framing a centered vertical stem. */
+    val AutoSpace: ImageVector by lazy {
+        strokeIcon("AutoSpace", 2.0f) {
+            moveTo(12f, 4f); verticalLineTo(20f)
+            moveTo(2.5f, 12f); horizontalLineTo(8f)
+            moveTo(5.8f, 9.5f); lineTo(8.3f, 12f); lineTo(5.8f, 14.5f)
+            moveTo(21.5f, 12f); horizontalLineTo(16f)
+            moveTo(18.2f, 9.5f); lineTo(15.7f, 12f); lineTo(18.2f, 14.5f)
+        }
+    }
+
+    /** Specimen waterfall: descending horizontal bars representing 12pt-144pt type sizes. */
+    val Waterfall: ImageVector by lazy {
+        strokeIcon("Waterfall", 2.15f) {
+            moveTo(4f, 6.5f); horizontalLineTo(20f)
+            moveTo(4f, 11f); horizontalLineTo(16.5f)
+            moveTo(4f, 15f); horizontalLineTo(13f)
+            moveTo(4f, 18.5f); horizontalLineTo(9.5f)
+        }
+    }
+
+    /** Export specimen document (page with corner fold and downward arrow). */
+    val ExportDocument: ImageVector by lazy {
+        strokeIcon("ExportDocument", 2.0f) {
+            moveTo(6f, 3.5f)
+            horizontalLineTo(14.5f)
+            lineTo(18.5f, 7.5f)
+            verticalLineTo(20.5f)
+            horizontalLineTo(6f)
+            close()
+            moveTo(14f, 3.5f); verticalLineTo(8f); horizontalLineTo(18.5f)
+            moveTo(12f, 11f); verticalLineTo(17.5f)
+            moveTo(9.5f, 15f); lineTo(12f, 17.5f); lineTo(14.5f, 15f)
+        }
+    }
 }

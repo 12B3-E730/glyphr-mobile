@@ -18,6 +18,7 @@ import com.glyphrstudio.mobile.core.fontio.FontFluxJsonImporter
 import com.glyphrstudio.mobile.core.geometry.GlyphHistory
 import com.glyphrstudio.mobile.core.geometry.ShapeOps
 import com.glyphrstudio.mobile.core.geometry.ShapeResolver
+import com.glyphrstudio.mobile.core.metrics.MetricsOps
 import com.glyphrstudio.mobile.core.model.CharacterRangeData
 import com.glyphrstudio.mobile.core.model.ComponentInstanceData
 import com.glyphrstudio.mobile.core.model.FontMeta
@@ -49,6 +50,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.math.roundToInt
 
 enum class WorkspaceTab(val label: String) {
     GLYPHS("Glyphs"),
@@ -678,12 +680,89 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             historyVersion++
         }
         val nextProj = proj.withUpdatedItem(updated)
-        if (pushHistory) {
-            rebuildReverseLinks(nextProj)
+        val finalProj = if (pushHistory) {
+            val (cascadedProj, changedIds) = MetricsOps.cascadeSidebearingLinks(nextProj, itemId)
+            rebuildReverseLinks(cascadedProj)
+            invalidateItemAndDependents(itemId)
+            if (changedIds.isNotEmpty()) {
+                invalidateItems(changedIds)
+            }
+            cascadedProj
+        } else {
+            invalidateItemAndDependents(itemId)
+            nextProj
         }
-        invalidateItemAndDependents(itemId)
         // Skip cancelling/launching autosave coroutine on every 120Hz drag move frame!
-        updateProjectInternal({ nextProj }, scheduleSave = pushHistory)
+        updateProjectInternal({ finalProj }, scheduleSave = pushHistory)
+    }
+
+    fun applyAutoSpace(itemId: String) {
+        val glyph = ensureGlyphExists(itemId) ?: return
+        val proj = currentProject ?: return
+        val updated = MetricsOps.autoSpaceGlyph(glyph, proj)
+        if (updated == glyph) {
+            statusBanner = if (glyph.shapes.isEmpty()) "Draw outlines before auto-spacing" else "Spacing unchanged"
+            return
+        }
+        commitGlyphChange(itemId, updated)
+        val afterProj = currentProject ?: proj
+        val lsb = MetricsOps.computeLsb(updated, afterProj)?.roundToInt()
+        val rsb = MetricsOps.computeRsb(updated, afterProj)?.roundToInt()
+        val detail = if (lsb != null && rsb != null) " (LSB $lsb · RSB $rsb)" else ""
+        statusBanner = "Auto-spaced ${updated.hexLabel}$detail"
+    }
+
+    fun setSidebearingLink(
+        itemId: String,
+        isLsb: Boolean,
+        sourceId: String?,
+        offset: Double = 0.0
+    ): Boolean {
+        val glyph = ensureGlyphExists(itemId) ?: return false
+        val proj = currentProject ?: return false
+        val sideLabel = if (isLsb) "LSB" else "RSB"
+        if (sourceId == null) {
+            val cleared = if (isLsb) glyph.copy(lsbLink = null) else glyph.copy(rsbLink = null)
+            commitGlyphChange(itemId, cleared)
+            statusBanner = "Unlinked $sideLabel for ${glyph.hexLabel}"
+            return true
+        }
+        if (MetricsOps.wouldCreateSidebearingCycle(itemId, sourceId, isLsb, proj)) {
+            statusBanner = "Can't link $sideLabel: would create a loop"
+            return false
+        }
+        val source = proj.getItem(sourceId)
+        if (source == null) {
+            statusBanner = "Link source glyph not found"
+            return false
+        }
+        val encoded = MetricsOps.formatSidebearingLink(sourceId, offset)
+        val withLink = if (isLsb) glyph.copy(lsbLink = encoded) else glyph.copy(rsbLink = encoded)
+        val sourceVal = if (isLsb) {
+            MetricsOps.computeLsb(source, proj)
+        } else {
+            MetricsOps.computeRsb(source, proj)
+        }
+        val updated = if (sourceVal != null) {
+            val targetVal = sourceVal + offset
+            if (isLsb) MetricsOps.applyLsb(withLink, targetVal, proj)
+            else MetricsOps.applyRsb(withLink, targetVal, proj)
+        } else {
+            withLink
+        }
+        commitGlyphChange(itemId, updated)
+        val srcLabel = source.displayChar.ifBlank { source.hexLabel }
+        val offRounded = (offset * 10.0).roundToInt() / 10.0
+        val offTxt = when {
+            offRounded == 0.0 -> ""
+            offRounded == offRounded.roundToInt().toDouble() -> {
+                val i = offRounded.roundToInt()
+                if (i > 0) "+$i" else "$i"
+            }
+            else -> if (offRounded > 0.0) "+$offRounded" else "$offRounded"
+        }
+        statusBanner = "Linked $sideLabel to =$srcLabel$offTxt"
+        return true
     }
 
     fun markDirtyAndScheduleSave() {

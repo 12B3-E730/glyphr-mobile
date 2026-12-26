@@ -26,10 +26,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -39,7 +41,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -48,11 +52,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +70,8 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,22 +79,26 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.glyphrstudio.mobile.StudioViewModel
 import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
+import com.glyphrstudio.mobile.core.model.KernGroupData
 import com.glyphrstudio.mobile.core.model.WritingDirection
 import com.glyphrstudio.mobile.core.shaper.ScriptShaper
 import com.glyphrstudio.mobile.core.shaper.ShapedGlyph
 import com.glyphrstudio.mobile.core.shaper.ShapingTrace
+import com.glyphrstudio.mobile.core.shaper.TraceStep
+import com.glyphrstudio.mobile.feature.rules.KerningCanvasDialog
 import com.glyphrstudio.mobile.feature.tutorial.TutorialHelpButton
 import com.glyphrstudio.mobile.feature.tutorial.TutorialTipBanner
 import com.glyphrstudio.mobile.feature.tutorial.TutorialTips
 import com.glyphrstudio.mobile.ui.designsystem.GlyphThumbnail
 import com.glyphrstudio.mobile.ui.designsystem.LocalStudioLayoutInfo
-import com.glyphrstudio.mobile.ui.designsystem.PillActionChip
 import com.glyphrstudio.mobile.ui.designsystem.StudioContainedLoader
 import com.glyphrstudio.mobile.ui.designsystem.StudioIcons
 import com.glyphrstudio.mobile.ui.designsystem.StudioSegmentedGroup
 import com.glyphrstudio.mobile.ui.designsystem.StudioToneBadge
 import com.glyphrstudio.mobile.ui.designsystem.pressScale
 import com.glyphrstudio.mobile.ui.rendering.GlyphPathCache
+import kotlinx.coroutines.launch
+import java.util.UUID
 
 private const val MAX_INLINE_LANDSCAPE_KEYS = 96
 
@@ -98,8 +111,11 @@ fun TypeLabScreen(
     val project = vm.currentProject ?: return
     val font = project.settings.font
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val layoutInfo = LocalStudioLayoutInfo.current
     val isLandscape = layoutInfo.isLandscape
+
+    var labMode by remember { mutableIntStateOf(0) } // 0 = Proof, 1 = Kern, 2 = Waterfall
 
     var text by remember {
         mutableStateOf(
@@ -110,27 +126,50 @@ fun TypeLabScreen(
         )
     }
     var showAllLandscapeKeys by remember { mutableStateOf(false) }
-    var enableCalt by remember { mutableStateOf(true) }
-    var enableLiga by remember { mutableStateOf(true) }
-    var enableKern by remember { mutableStateOf(true) }
-    var enablePos by remember { mutableStateOf(true) }
+    var enabledFeatures by remember {
+        mutableStateOf(ScriptShaper.CORE_DEBUG_FEATURES.filter { it != "dlig" }.toSet())
+    }
+    var showExtendedFeaturesSheet by remember { mutableStateOf(false) }
     var useHarfBuzzFont by remember { mutableStateOf(false) }
     var showSystemInput by remember { mutableStateOf(false) }
     var fontSizePx by remember { mutableFloatStateOf(110f) }
     var showTraceSheet by remember { mutableStateOf(false) }
     var showTraceInline by remember { mutableStateOf(false) }
+    var isExportingSpecimen by remember { mutableStateOf(false) }
+
+    var showKernCanvas by remember { mutableStateOf(false) }
+    var activeKernId by remember { mutableStateOf<String?>(null) }
+
+    val extendedActiveCount = remember(enabledFeatures) {
+        enabledFeatures.count { it !in ScriptShaper.CORE_DEBUG_FEATURES }
+    }
+    val fontFeatureSettings = remember(enabledFeatures) {
+        val coreParts = ScriptShaper.CORE_DEBUG_FEATURES.map { tag ->
+            "'$tag' ${if (tag in enabledFeatures) 1 else 0}"
+        }
+        val extParts = enabledFeatures
+            .filter { it !in ScriptShaper.CORE_DEBUG_FEATURES }
+            .sorted()
+            .map { tag -> "'$tag' 1" }
+        (coreParts + extParts).joinToString(", ")
+    }
 
     val dir = project.neography.writingDirection
     val (shapedLines, traces) = remember(
         vm.revision,
         text,
-        enableCalt,
-        enablePos,
-        enableLiga,
-        enableKern,
+        enabledFeatures,
         dir
     ) {
-        ScriptShaper.shapeText(text, project, enableCalt, enablePos, enableLiga, enableKern)
+        ScriptShaper.shapeText(
+            text = text,
+            project = project,
+            enableCalt = true,
+            enablePos = true,
+            enableLiga = true,
+            enableKern = true,
+            enabledFeatures = enabledFeatures
+        )
     }
 
     val drawnGlyphs = remember(vm.revision) {
@@ -141,6 +180,10 @@ fun TypeLabScreen(
 
     val dirOptions = listOf(WritingDirection.LTR, WritingDirection.RTL, WritingDirection.TTB)
     val selDirIdx = dirOptions.indexOf(dir).coerceAtLeast(0)
+
+    val onToggleFeature: (String) -> Unit = { tag ->
+        enabledFeatures = if (tag in enabledFeatures) enabledFeatures - tag else enabledFeatures + tag
+    }
 
     val onSelectDirection: (Int) -> Unit = { idx ->
         val nextDir = dirOptions[idx]
@@ -169,6 +212,47 @@ fun TypeLabScreen(
     val onBackspace: () -> Unit = {
         val cps = text.codePoints().toArray()
         if (cps.isNotEmpty()) text = String(cps, 0, cps.size - 1)
+    }
+
+    val onExportSpecimen: (Boolean) -> Unit = { asPdf ->
+        if (!isExportingSpecimen) {
+            isExportingSpecimen = true
+            scope.launch {
+                val sample = text.ifBlank {
+                    drawnGlyphs.take(12).joinToString("") { it.displayChar }
+                        .ifBlank { "Hamburgefontsiv 0123456789" }
+                }
+                val result = if (asPdf) {
+                    SpecimenSheetExporter.exportAndSharePdf(
+                        context = context,
+                        project = project,
+                        sampleText = sample,
+                        typeface = if (useHarfBuzzFont) vm.previewTypeface else null,
+                        fontFeatureSettings = fontFeatureSettings,
+                        repository = vm.repository,
+                        pathCache = vm.pathCache,
+                        revision = vm.revision
+                    )
+                } else {
+                    SpecimenSheetExporter.exportAndSharePng(
+                        context = context,
+                        project = project,
+                        sampleText = sample,
+                        typeface = if (useHarfBuzzFont) vm.previewTypeface else null,
+                        fontFeatureSettings = fontFeatureSettings,
+                        repository = vm.repository,
+                        pathCache = vm.pathCache,
+                        revision = vm.revision
+                    )
+                }
+                isExportingSpecimen = false
+                result.onSuccess { fileName ->
+                    vm.statusBanner = "Exported $fileName"
+                }.onFailure { err ->
+                    vm.statusBanner = "Export failed: ${err.message?.take(160) ?: "unknown error"}"
+                }
+            }
+        }
     }
 
     val ink = MaterialTheme.colorScheme.onSurface
@@ -227,6 +311,9 @@ fun TypeLabScreen(
                                 update = { tv ->
                                     tv.text = text
                                     tv.typeface = tf
+                                    if (tv.fontFeatureSettings != fontFeatureSettings) {
+                                        tv.fontFeatureSettings = fontFeatureSettings
+                                    }
                                     tv.setTextColor(inkArgb)
                                     tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
                                     tv.textDirection = if (isRtl) TextView.TEXT_DIRECTION_RTL else TextView.TEXT_DIRECTION_LTR
@@ -348,51 +435,34 @@ fun TypeLabScreen(
         }
     }
 
-    if (isLandscape) {
-        val cols = if (layoutInfo.widthDp >= 840) 7 else 6
-        val visibleLandscapeKeys = if (showAllLandscapeKeys || drawnGlyphs.size <= MAX_INLINE_LANDSCAPE_KEYS) {
-            drawnGlyphs
-        } else {
-            drawnGlyphs.take(MAX_INLINE_LANDSCAPE_KEYS)
-        }
-        val keyRows = remember(visibleLandscapeKeys, cols) {
-            visibleLandscapeKeys.chunked(cols)
-        }
+    val extendedFeaturesChipLabel = if (extendedActiveCount > 0) "ss/cv · $extendedActiveCount" else "ss/cv"
 
-        Row(
+    if (isLandscape) {
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(contentPadding)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Left pane: single-row compact toolbar + full-height live stage
-            Column(
-                modifier = Modifier.weight(1.2f).fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                StudioSegmentedGroup(
+                    options = listOf("Proof", "Kern", "Waterfall"),
+                    selectedIndex = labMode,
+                    onSelect = { labMode = it },
+                    modifier = Modifier.width(300.dp)
+                )
+                Spacer(Modifier.weight(1f))
+                if (labMode == 0) {
                     CompactSegmentedToggle(
                         options = listOf("LTR", "RTL", "TTB"),
                         selectedIndex = selDirIdx,
                         onSelect = onSelectDirection,
                         modifier = Modifier.width(126.dp)
-                    )
-                    CompactFilterChip("calt", enableCalt, { enableCalt = !enableCalt })
-                    CompactFilterChip("liga", enableLiga, { enableLiga = !enableLiga })
-                    CompactFilterChip("kern", enableKern, { enableKern = !enableKern })
-                    CompactFilterChip("pos", enablePos, { enablePos = !enablePos })
-                    CompactFilterChip(
-                        label = if (vm.isCompilingPreview) "…" else "Verify TTF",
-                        selected = false,
-                        onClick = onVerifyTtf,
-                        outlined = true
                     )
                     CompactSegmentedToggle(
                         options = listOf("Canvas", "HB"),
@@ -400,186 +470,268 @@ fun TypeLabScreen(
                         onSelect = onSelectPreviewEngine,
                         modifier = Modifier.width(104.dp)
                     )
-                    TutorialHelpButton(
-                        onClick = { vm.openTutorial(3) },
-                        modifier = Modifier.size(32.dp)
+                    CompactFilterChip(
+                        label = if (vm.isCompilingPreview) "…" else "Verify TTF",
+                        selected = false,
+                        onClick = onVerifyTtf,
+                        outlined = true
                     )
                 }
-
-                stage(Modifier.fillMaxWidth().weight(1f))
+                TutorialHelpButton(
+                    onClick = { vm.openTutorial(3) },
+                    modifier = Modifier.size(32.dp)
+                )
             }
 
-            // Right pane: scrollable workstation controls + dense keypad + inline trace
-            Column(
-                modifier = Modifier
-                    .weight(0.95f)
-                    .fillMaxHeight()
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                TutorialTipBanner(
-                    text = TutorialTips.TYPE,
-                    visible = vm.isTipVisible("type"),
-                    onDismiss = { vm.dismissTip("type") },
-                    onOpenGuide = { vm.openTutorial(3) }
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        "${(fontSizePx * 0.42f).toInt()}pt",
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.width(38.dp)
-                    )
-                    Slider(
-                        value = fontSizePx,
-                        onValueChange = { fontSizePx = it },
-                        valueRange = 48f..240f,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    placeholder = {
-                        Text(
-                            "Type text…",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    textStyle = MaterialTheme.typography.bodySmall,
-                    singleLine = false,
-                    maxLines = 2,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        if (keyRows.isEmpty()) {
-                            Text(
-                                "No drawn glyphs yet.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
-                            )
-                        } else {
-                            keyRows.forEach { rowItems ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    rowItems.forEach { glyph ->
-                                        GlyphKeyCap(
-                                            glyph = glyph,
-                                            revision = vm.revision,
-                                            pathCache = vm.pathCache,
-                                            upm = font.upm,
-                                            ascent = font.ascent,
-                                            descent = font.descent,
-                                            project = project,
-                                            modifier = Modifier.weight(1f).height(40.dp),
-                                            onClick = { text += glyph.displayChar }
-                                        )
-                                    }
-                                    repeat(cols - rowItems.size) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                            if (drawnGlyphs.size > MAX_INLINE_LANDSCAPE_KEYS) {
-                                Text(
-                                    text = if (showAllLandscapeKeys) "Show fewer keys"
-                                    else "Show all ${drawnGlyphs.size} keys",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier
-                                        .align(Alignment.CenterHorizontally)
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable { showAllLandscapeKeys = !showAllLandscapeKeys }
-                                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            KeyCap("Space", Modifier.weight(2f), heightDp = 38) { text += " " }
-                            IconKeyCap(StudioIcons.ReturnKey, "New line", Modifier.weight(1f), heightDp = 38) { text += "\n" }
-                            IconKeyCap(StudioIcons.Backspace, "Backspace", Modifier.weight(1f), heightDp = 38, onClick = onBackspace)
-                            IconKeyCap(Icons.Default.Close, "Clear", Modifier.weight(1f), heightDp = 38) { text = "" }
-                        }
+            when (labMode) {
+                1 -> TouchKernStrip(
+                    vm = vm,
+                    project = project,
+                    isLandscape = true,
+                    onOpenFullKernCanvas = { ruleId ->
+                        activeKernId = ruleId
+                        showKernCanvas = true
                     }
-                }
+                )
+                2 -> WaterfallPane(
+                    vm = vm,
+                    project = project,
+                    text = text,
+                    onTextChange = { text = it },
+                    drawnGlyphs = drawnGlyphs,
+                    enabledFeatures = enabledFeatures,
+                    fontFeatureSettings = fontFeatureSettings,
+                    useHarfBuzzFont = useHarfBuzzFont,
+                    isExporting = isExportingSpecimen,
+                    isLandscape = true,
+                    onSelectEngine = onSelectPreviewEngine,
+                    onOpenExtendedFeatures = { showExtendedFeaturesSheet = true },
+                    extendedActiveCount = extendedActiveCount,
+                    onExportPng = { onExportSpecimen(false) },
+                    onExportPdf = { onExportSpecimen(true) }
+                )
+                else -> {
+                    val cols = if (layoutInfo.widthDp >= 840) 7 else 6
+                    val visibleLandscapeKeys = if (showAllLandscapeKeys || drawnGlyphs.size <= MAX_INLINE_LANDSCAPE_KEYS) {
+                        drawnGlyphs
+                    } else {
+                        drawnGlyphs.take(MAX_INLINE_LANDSCAPE_KEYS)
+                    }
+                    val keyRows = remember(visibleLandscapeKeys, cols) {
+                        visibleLandscapeKeys.chunked(cols)
+                    }
 
-                // Inline collapsible Shaping Trace card
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showTraceInline = !showTraceInline }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                    Row(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // Left pane: OpenType feature toggle bar + full-height live stage
+                        Column(
+                            modifier = Modifier.weight(1.2f).fillMaxHeight(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ScriptShaper.CORE_DEBUG_FEATURES.forEach { tag ->
+                                    CompactFilterChip(
+                                        label = tag,
+                                        selected = tag in enabledFeatures,
+                                        onClick = { onToggleFeature(tag) }
+                                    )
+                                }
+                                CompactFilterChip(
+                                    label = extendedFeaturesChipLabel,
+                                    selected = extendedActiveCount > 0,
+                                    onClick = { showExtendedFeaturesSheet = true },
+                                    outlined = extendedActiveCount == 0
+                                )
+                            }
+
+                            stage(Modifier.fillMaxWidth().weight(1f))
+                        }
+
+                        // Right pane: scrollable workstation controls + dense keypad + inline lookup trace
+                        Column(
+                            modifier = Modifier
+                                .weight(0.95f)
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TutorialTipBanner(
+                                text = TutorialTips.TYPE,
+                                visible = vm.isTipVisible("type"),
+                                onDismiss = { vm.dismissTip("type") },
+                                onOpenGuide = { vm.openTutorial(3) }
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    "Shaping trace",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
+                                    "${(fontSizePx * 0.42f).toInt()}pt",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.width(38.dp)
                                 )
-                                StudioToneBadge(
-                                    text = if (traces.size > 1) "${dir.name} · ${traces.size}L" else dir.name,
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                Slider(
+                                    value = fontSizePx,
+                                    onValueChange = { fontSizePx = it },
+                                    valueRange = 48f..240f,
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
-                            Icon(
-                                imageVector = if (showTraceInline) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                contentDescription = if (showTraceInline) "Collapse trace" else "Expand trace",
-                                modifier = Modifier.size(20.dp)
+
+                            OutlinedTextField(
+                                value = text,
+                                onValueChange = { text = it },
+                                placeholder = {
+                                    Text(
+                                        "Type text…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                textStyle = MaterialTheme.typography.bodySmall,
+                                singleLine = false,
+                                maxLines = 2,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
                             )
-                        }
-                        AnimatedVisibility(
-                            visible = showTraceInline,
-                            enter = fadeIn() + expandVertically(),
-                            exit = fadeOut() + shrinkVertically()
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                TraceContent(
-                                    text = text,
-                                    traces = traces,
-                                    shapingOrder = project.neography.shapingOrder
-                                )
+                                Column(
+                                    modifier = Modifier.padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (keyRows.isEmpty()) {
+                                        Text(
+                                            "No drawn glyphs yet.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
+                                        )
+                                    } else {
+                                        keyRows.forEach { rowItems ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                rowItems.forEach { glyph ->
+                                                    GlyphKeyCap(
+                                                        glyph = glyph,
+                                                        revision = vm.revision,
+                                                        pathCache = vm.pathCache,
+                                                        upm = font.upm,
+                                                        ascent = font.ascent,
+                                                        descent = font.descent,
+                                                        project = project,
+                                                        modifier = Modifier.weight(1f).height(40.dp),
+                                                        onClick = { text += glyph.displayChar }
+                                                    )
+                                                }
+                                                repeat(cols - rowItems.size) {
+                                                    Spacer(Modifier.weight(1f))
+                                                }
+                                            }
+                                        }
+                                        if (drawnGlyphs.size > MAX_INLINE_LANDSCAPE_KEYS) {
+                                            Text(
+                                                text = if (showAllLandscapeKeys) "Show fewer keys"
+                                                else "Show all ${drawnGlyphs.size} keys",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .align(Alignment.CenterHorizontally)
+                                                    .clip(RoundedCornerShape(50))
+                                                    .clickable { showAllLandscapeKeys = !showAllLandscapeKeys }
+                                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        KeyCap("Space", Modifier.weight(2f), heightDp = 38) { text += " " }
+                                        IconKeyCap(StudioIcons.ReturnKey, "New line", Modifier.weight(1f), heightDp = 38) { text += "\n" }
+                                        IconKeyCap(StudioIcons.Backspace, "Backspace", Modifier.weight(1f), heightDp = 38, onClick = onBackspace)
+                                        IconKeyCap(Icons.Default.Close, "Clear", Modifier.weight(1f), heightDp = 38) { text = "" }
+                                    }
+                                }
+                            }
+
+                            // Inline collapsible Lookup Trace Inspector card
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { showTraceInline = !showTraceInline }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                "Lookup trace",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            StudioToneBadge(
+                                                text = if (traces.size > 1) "${dir.name} · ${traces.size}L" else dir.name,
+                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = if (showTraceInline) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                            contentDescription = if (showTraceInline) "Collapse trace" else "Expand trace",
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    AnimatedVisibility(
+                                        visible = showTraceInline,
+                                        enter = fadeIn() + expandVertically(),
+                                        exit = fadeOut() + shrinkVertically()
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                                        ) {
+                                            TraceContent(
+                                                text = text,
+                                                traces = traces,
+                                                project = project,
+                                                enabledFeatures = enabledFeatures,
+                                                revision = vm.revision,
+                                                shapingOrder = project.neography.shapingOrder
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -595,132 +747,180 @@ fun TypeLabScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            TutorialTipBanner(
-                text = TutorialTips.TYPE,
-                visible = vm.isTipVisible("type"),
-                onDismiss = { vm.dismissTip("type") },
-                onOpenGuide = { vm.openTutorial(3) }
-            )
-
             StudioSegmentedGroup(
-                options = listOf("LTR", "RTL", "TTB"),
-                selectedIndex = selDirIdx,
-                onSelect = onSelectDirection,
+                options = listOf("Proof", "Kern", "Waterfall"),
+                selectedIndex = labMode,
+                onSelect = { labMode = it },
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    item { PillActionChip("Calt", enableCalt, { enableCalt = !enableCalt }) }
-                    item { PillActionChip("Liga", enableLiga, { enableLiga = !enableLiga }) }
-                    item { PillActionChip("Kern", enableKern, { enableKern = !enableKern }) }
-                    item { PillActionChip("Pos", enablePos, { enablePos = !enablePos }) }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CompactSegmentedToggle(
-                        options = listOf("Canvas", "HB"),
-                        selectedIndex = if (useHarfBuzzFont) 1 else 0,
-                        onSelect = onSelectPreviewEngine,
-                        modifier = Modifier.width(114.dp)
-                    )
-                    OutlinedButton(
-                        onClick = onVerifyTtf,
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text(
-                            if (vm.isCompilingPreview) "Compiling…" else "Verify TTF",
-                            style = MaterialTheme.typography.labelMedium
-                        )
+            when (labMode) {
+                1 -> TouchKernStrip(
+                    vm = vm,
+                    project = project,
+                    isLandscape = false,
+                    onOpenFullKernCanvas = { ruleId ->
+                        activeKernId = ruleId
+                        showKernCanvas = true
                     }
-                    OutlinedButton(
-                        onClick = { showTraceSheet = true },
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text("Trace", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-
-            stage(Modifier.fillMaxWidth().weight(1f))
-
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 96.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        "${(fontSizePx * 0.42f).toInt()}pt",
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.width(40.dp)
+                )
+                2 -> WaterfallPane(
+                    vm = vm,
+                    project = project,
+                    text = text,
+                    onTextChange = { text = it },
+                    drawnGlyphs = drawnGlyphs,
+                    enabledFeatures = enabledFeatures,
+                    fontFeatureSettings = fontFeatureSettings,
+                    useHarfBuzzFont = useHarfBuzzFont,
+                    isExporting = isExportingSpecimen,
+                    isLandscape = false,
+                    onSelectEngine = onSelectPreviewEngine,
+                    onOpenExtendedFeatures = { showExtendedFeaturesSheet = true },
+                    extendedActiveCount = extendedActiveCount,
+                    onExportPng = { onExportSpecimen(false) },
+                    onExportPdf = { onExportSpecimen(true) }
+                )
+                else -> {
+                    TutorialTipBanner(
+                        text = TutorialTips.TYPE,
+                        visible = vm.isTipVisible("type"),
+                        onDismiss = { vm.dismissTip("type") },
+                        onOpenGuide = { vm.openTutorial(3) }
                     )
-                    Slider(
-                        value = fontSizePx,
-                        onValueChange = { fontSizePx = it },
-                        valueRange = 48f..240f,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
 
-                if (showSystemInput) {
-                    OutlinedTextField(
-                        value = text,
-                        onValueChange = { text = it },
-                        placeholder = {
-                            Text("Type with system keyboard…")
-                        },
-                        singleLine = false,
-                        maxLines = 2,
-                        shape = RoundedCornerShape(16.dp),
+                    StudioSegmentedGroup(
+                        options = listOf("LTR", "RTL", "TTB"),
+                        selectedIndex = selDirIdx,
+                        onSelect = onSelectDirection,
                         modifier = Modifier.fillMaxWidth()
                     )
-                }
 
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(drawnGlyphs, key = { it.id }) { glyph ->
-                                GlyphKeyCap(
-                                    glyph = glyph,
-                                    revision = vm.revision,
-                                    pathCache = vm.pathCache,
-                                    upm = font.upm,
-                                    ascent = font.ascent,
-                                    descent = font.descent,
-                                    project = project,
-                                    modifier = Modifier.widthIn(min = 46.dp).height(46.dp),
-                                    onClick = { text += glyph.displayChar }
+                            items(ScriptShaper.CORE_DEBUG_FEATURES, key = { it }) { tag ->
+                                CompactFilterChip(
+                                    label = tag,
+                                    selected = tag in enabledFeatures,
+                                    onClick = { onToggleFeature(tag) }
+                                )
+                            }
+                            item {
+                                CompactFilterChip(
+                                    label = extendedFeaturesChipLabel,
+                                    selected = extendedActiveCount > 0,
+                                    onClick = { showExtendedFeaturesSheet = true },
+                                    outlined = extendedActiveCount == 0
                                 )
                             }
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            IconKeyCap(StudioIcons.Keyboard, "System keyboard", Modifier.weight(0.9f)) {
-                                showSystemInput = !showSystemInput
+                            CompactSegmentedToggle(
+                                options = listOf("Canvas", "HB"),
+                                selectedIndex = if (useHarfBuzzFont) 1 else 0,
+                                onSelect = onSelectPreviewEngine,
+                                modifier = Modifier.width(114.dp)
+                            )
+                            OutlinedButton(
+                                onClick = onVerifyTtf,
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text(
+                                    if (vm.isCompilingPreview) "Compiling…" else "Verify TTF",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             }
-                            KeyCap("Space", Modifier.weight(1.8f)) { text += " " }
-                            IconKeyCap(StudioIcons.ReturnKey, "New line", Modifier.weight(0.9f)) { text += "\n" }
-                            IconKeyCap(StudioIcons.Backspace, "Backspace", Modifier.weight(0.9f), onClick = onBackspace)
-                            IconKeyCap(Icons.Default.Close, "Clear", Modifier.weight(0.9f)) { text = "" }
+                            OutlinedButton(
+                                onClick = { showTraceSheet = true },
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text("Trace", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    stage(Modifier.fillMaxWidth().weight(1f))
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 96.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "${(fontSizePx * 0.42f).toInt()}pt",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.width(40.dp)
+                            )
+                            Slider(
+                                value = fontSizePx,
+                                onValueChange = { fontSizePx = it },
+                                valueRange = 48f..240f,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        if (showSystemInput) {
+                            OutlinedTextField(
+                                value = text,
+                                onValueChange = { text = it },
+                                placeholder = {
+                                    Text("Type with system keyboard…")
+                                },
+                                singleLine = false,
+                                maxLines = 2,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(drawnGlyphs, key = { it.id }) { glyph ->
+                                        GlyphKeyCap(
+                                            glyph = glyph,
+                                            revision = vm.revision,
+                                            pathCache = vm.pathCache,
+                                            upm = font.upm,
+                                            ascent = font.ascent,
+                                            descent = font.descent,
+                                            project = project,
+                                            modifier = Modifier.widthIn(min = 46.dp).height(46.dp),
+                                            onClick = { text += glyph.displayChar }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    IconKeyCap(StudioIcons.Keyboard, "System keyboard", Modifier.weight(0.9f)) {
+                                        showSystemInput = !showSystemInput
+                                    }
+                                    KeyCap("Space", Modifier.weight(1.8f)) { text += " " }
+                                    IconKeyCap(StudioIcons.ReturnKey, "New line", Modifier.weight(0.9f)) { text += "\n" }
+                                    IconKeyCap(StudioIcons.Backspace, "Backspace", Modifier.weight(0.9f), onClick = onBackspace)
+                                    IconKeyCap(Icons.Default.Close, "Clear", Modifier.weight(0.9f)) { text = "" }
+                                }
+                            }
                         }
                     }
                 }
@@ -728,7 +928,18 @@ fun TypeLabScreen(
         }
     }
 
-    if (showTraceSheet && !isLandscape) {
+    if (showExtendedFeaturesSheet) {
+        ExtendedFeaturesBottomSheet(
+            enabledFeatures = enabledFeatures,
+            onToggle = onToggleFeature,
+            onClearExtended = {
+                enabledFeatures = enabledFeatures.filterTo(mutableSetOf()) { it in ScriptShaper.CORE_DEBUG_FEATURES }
+            },
+            onDismiss = { showExtendedFeaturesSheet = false }
+        )
+    }
+
+    if (showTraceSheet && !isLandscape && labMode == 0) {
         ModalBottomSheet(onDismissRequest = { showTraceSheet = false }) {
             Column(
                 modifier = Modifier
@@ -738,12 +949,423 @@ fun TypeLabScreen(
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Shaping rule trace", style = MaterialTheme.typography.headlineMedium)
+                Text("Lookup trace inspector", style = MaterialTheme.typography.headlineMedium)
                 TraceContent(
                     text = text,
                     traces = traces,
+                    project = project,
+                    enabledFeatures = enabledFeatures,
+                    revision = vm.revision,
                     shapingOrder = project.neography.shapingOrder
                 )
+            }
+        }
+    }
+
+    if (showKernCanvas) {
+        val allKernIds = remember(project.kerning) { project.kerning.keys.toList() }
+        val currentKernData = activeKernId?.let { project.kerning[it] }
+        val resolvedClasses = remember(vm.revision, project.neography.classes, project.neography.classExpressions) {
+            ScriptShaper.resolveProjectClasses(project)
+        }
+        val universe = remember(vm.revision, resolvedClasses) {
+            (project.glyphs.values.mapNotNull { it.codePoint }.filter { it > 0 } +
+                resolvedClasses.values.flatten()).distinct()
+        }
+        KerningCanvasDialog(
+            initialId = activeKernId,
+            initialData = currentKernData,
+            allKernIds = allKernIds,
+            project = project,
+            classes = resolvedClasses,
+            universe = universe,
+            pathCache = vm.pathCache,
+            revision = vm.revision,
+            onDismiss = {
+                showKernCanvas = false
+                activeKernId = null
+            },
+            onSave = { existingId, leftSlots, rightSlots, seqSlots, backSlots, aheadSlots, valNum, dx, dy, dAdv, featTag, closeAfter ->
+                val id = existingId ?: "kern-${UUID.randomUUID().toString().take(8)}"
+                val kg = KernGroupData(
+                    leftGroup = leftSlots,
+                    rightGroup = rightSlots,
+                    value = valNum,
+                    sequence = seqSlots,
+                    backtrackPattern = backSlots,
+                    lookaheadPattern = aheadSlots,
+                    deltaX = dx,
+                    deltaY = dy,
+                    deltaAdvance = dAdv,
+                    featureTag = featTag
+                )
+                vm.updateProject { it.copy(kerning = it.kerning + (id to kg)) }
+                if (closeAfter) {
+                    showKernCanvas = false
+                    activeKernId = null
+                }
+            },
+            onDelete = { id ->
+                vm.updateProject { it.copy(kerning = it.kerning - id) }
+                showKernCanvas = false
+                activeKernId = null
+            },
+            onNavigateRule = { nextId ->
+                activeKernId = nextId
+            }
+        )
+    }
+}
+
+@Composable
+private fun WaterfallPane(
+    vm: StudioViewModel,
+    project: GlyphrProject,
+    text: String,
+    onTextChange: (String) -> Unit,
+    drawnGlyphs: List<GlyphData>,
+    enabledFeatures: Set<String>,
+    fontFeatureSettings: String,
+    useHarfBuzzFont: Boolean,
+    isExporting: Boolean,
+    isLandscape: Boolean,
+    onSelectEngine: (Int) -> Unit,
+    onOpenExtendedFeatures: () -> Unit,
+    extendedActiveCount: Int,
+    onExportPng: () -> Unit,
+    onExportPdf: () -> Unit
+) {
+    val font = project.settings.font
+    val density = LocalDensity.current
+    val ink = MaterialTheme.colorScheme.onSurface
+    val inkArgb = ink.toArgb()
+    val dir = project.neography.writingDirection
+    val isRtl = dir == WritingDirection.RTL
+    val tf = if (useHarfBuzzFont) vm.previewTypeface else null
+
+    val sampleLine = remember(text, drawnGlyphs) {
+        val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+        firstLine ?: drawnGlyphs.take(12).joinToString("") { it.displayChar }
+            .ifBlank { "Hamburgefontsiv 0123456789" }
+    }
+
+    val shapedSample = remember(vm.revision, sampleLine, enabledFeatures, dir, tf == null) {
+        if (tf == null) {
+            val shaped = ScriptShaper.shapeLine(
+                line = sampleLine,
+                project = project,
+                enableCalt = true,
+                enablePos = true,
+                enableLiga = true,
+                enableKern = true,
+                enabledFeatures = enabledFeatures
+            ).first
+            if (isRtl) shaped.reversed() else shaped
+        } else {
+            emptyList()
+        }
+    }
+
+    val upm = font.upm.coerceAtLeast(100).toFloat()
+    val totalUnits = remember(shapedSample) {
+        shapedSample.sumOf { it.xAdvance + it.kernAfter }.toFloat().coerceAtLeast(100f)
+    }
+    val ascDescSpan = (font.ascent - font.descent).coerceAtLeast(font.upm).toFloat()
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Controls + prominent PNG/PDF export pills
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = onTextChange,
+                        placeholder = { Text("Sample text for waterfall…", style = MaterialTheme.typography.bodySmall) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    CompactSegmentedToggle(
+                        options = listOf("Canvas", "HB"),
+                        selectedIndex = if (useHarfBuzzFont) 1 else 0,
+                        onSelect = onSelectEngine,
+                        modifier = Modifier.width(106.dp)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onExportPng,
+                        enabled = !isExporting,
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        if (isExporting) {
+                            StudioContainedLoader(modifier = Modifier.size(18.dp))
+                        } else {
+                            Icon(StudioIcons.Waterfall, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export PNG", style = MaterialTheme.typography.labelLarge)
+                    }
+                    OutlinedButton(
+                        onClick = onExportPdf,
+                        enabled = !isExporting,
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        Icon(StudioIcons.ExportDocument, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export PDF", style = MaterialTheme.typography.labelLarge)
+                    }
+                    CompactFilterChip(
+                        label = if (extendedActiveCount > 0) "ss/cv · $extendedActiveCount" else "ss/cv",
+                        selected = extendedActiveCount > 0,
+                        onClick = onOpenExtendedFeatures,
+                        outlined = extendedActiveCount == 0
+                    )
+                }
+            }
+        }
+
+        // Scrollable waterfall (12pt .. 144pt)
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(if (isLandscape) 18.dp else 24.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerLowest),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 12.dp,
+                bottom = if (isLandscape) 20.dp else 108.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(SpecimenSheetExporter.WATERFALL_SIZES_PT, key = { it }) { sizePt ->
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "$sizePt pt",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (sizePt == SpecimenSheetExporter.WATERFALL_SIZES_PT.first()) {
+                            StudioToneBadge(
+                                text = if (tf != null) "HarfBuzz" else "Vector",
+                                containerColor = if (tf != null) MaterialTheme.colorScheme.tertiaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = if (tf != null) MaterialTheme.colorScheme.onTertiaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        if (tf != null) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    TextView(ctx).apply {
+                                        maxLines = 1
+                                        setHorizontallyScrolling(true)
+                                        includeFontPadding = true
+                                    }
+                                },
+                                update = { tv ->
+                                    tv.text = sampleLine
+                                    tv.typeface = tf
+                                    if (tv.fontFeatureSettings != fontFeatureSettings) {
+                                        tv.fontFeatureSettings = fontFeatureSettings
+                                    }
+                                    tv.setTextColor(inkArgb)
+                                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizePt.toFloat())
+                                    tv.textDirection = if (isRtl) TextView.TEXT_DIRECTION_RTL else TextView.TEXT_DIRECTION_LTR
+                                }
+                            )
+                        } else {
+                            val sizePx = with(density) { sizePt.dp.toPx() }
+                            val scale = sizePx / upm
+                            val drawWidthDp = with(density) { (totalUnits * scale + 16f).toDp() }.coerceAtLeast(180.dp)
+                            val drawHeightDp = with(density) { (ascDescSpan * scale * 1.12f + 8f).toDp() }.coerceAtLeast(24.dp)
+                            Canvas(
+                                modifier = Modifier
+                                    .width(drawWidthDp)
+                                    .height(drawHeightDp)
+                            ) {
+                                val baselineY = font.ascent * scale + 4f
+                                var curX = 0f
+                                for (sg in shapedSample) {
+                                    val adv = (sg.xAdvance + sg.kernAfter).toFloat() * scale
+                                    sg.glyph?.let { g ->
+                                        val cached = vm.pathCache.get(g.id, vm.revision, g, project)
+                                        withTransform({
+                                            translate(
+                                                curX + (sg.xOffset * scale).toFloat(),
+                                                baselineY - (sg.yOffset * scale).toFloat()
+                                            )
+                                            scale(scale, -scale, Offset.Zero)
+                                        }) {
+                                            drawPath(cached.path, color = ink)
+                                        }
+                                    }
+                                    curX += adv
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ExtendedFeaturesBottomSheet(
+    enabledFeatures: Set<String>,
+    onToggle: (String) -> Unit,
+    onClearExtended: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val stylisticSets = remember { ScriptShaper.ALL_DEBUG_FEATURES.filter { it.startsWith("ss") } }
+    val charVariants = remember { ScriptShaper.ALL_DEBUG_FEATURES.filter { it.startsWith("cv") } }
+    val activeExtCount = enabledFeatures.count { it !in ScriptShaper.CORE_DEBUG_FEATURES }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Stylistic Sets & Variants",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        if (activeExtCount == 0) "Toggle ss01–ss20 and cv01–cv99 OpenType tags"
+                        else "$activeExtCount extended tag${if (activeExtCount == 1) "" else "s"} active",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (activeExtCount > 0) {
+                    TextButton(onClick = onClearExtended) { Text("Clear") }
+                }
+            }
+
+            Text(
+                "Stylistic Sets (ss01–ss20)",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            FeatureTagGrid(
+                tags = stylisticSets,
+                enabledFeatures = enabledFeatures,
+                onToggle = onToggle
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Text(
+                "Character Variants (cv01–cv99)",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            FeatureTagGrid(
+                tags = charVariants,
+                enabledFeatures = enabledFeatures,
+                onToggle = onToggle
+            )
+        }
+    }
+}
+
+@Composable
+private fun FeatureTagGrid(
+    tags: List<String>,
+    enabledFeatures: Set<String>,
+    onToggle: (String) -> Unit
+) {
+    val rows = remember(tags) { tags.chunked(5) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        rows.forEach { rowTags ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                rowTags.forEach { tag ->
+                    val selected = tag in enabledFeatures
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onToggle(tag) }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = tag,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                repeat(5 - rowTags.size) {
+                    Spacer(Modifier.weight(1f))
+                }
             }
         }
     }
@@ -932,37 +1554,161 @@ private fun IconKeyCap(
 private fun TraceContent(
     text: String,
     traces: List<ShapingTrace>,
+    project: GlyphrProject,
+    enabledFeatures: Set<String>,
+    revision: Long,
     shapingOrder: List<String>
 ) {
+    val words = remember(text) {
+        text.split(Regex("\\s+")).filter { it.isNotEmpty() }.distinct()
+    }
+    var selectedWord by remember(words) { mutableStateOf<String?>(null) }
+
+    val activeTraces = remember(selectedWord, traces, revision, enabledFeatures) {
+        val word = selectedWord
+        if (word != null) {
+            listOf(
+                ScriptShaper.shapeLine(
+                    line = word,
+                    project = project,
+                    enableCalt = true,
+                    enablePos = true,
+                    enableLiga = true,
+                    enableKern = true,
+                    enabledFeatures = enabledFeatures
+                ).second
+            )
+        } else {
+            traces
+        }
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (text.isEmpty() || traces.isEmpty()) {
             Text(
-                "Type text first to inspect the pipeline.",
+                "Type text first to inspect the lookup pipeline.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         } else {
-            traces.forEachIndexed { idx, trace ->
-                if (traces.size > 1) {
+            if (words.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CompactFilterChip(
+                        label = "All",
+                        selected = selectedWord == null,
+                        onClick = { selectedWord = null }
+                    )
+                    words.forEach { w ->
+                        CompactFilterChip(
+                            label = if (w.length > 12) w.take(12) + "…" else w,
+                            selected = selectedWord == w,
+                            onClick = { selectedWord = w }
+                        )
+                    }
+                }
+            }
+
+            activeTraces.forEachIndexed { idx, trace ->
+                if (activeTraces.size > 1) {
                     Text(
                         "Line ${idx + 1}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                TraceRow("Raw", trace.raw)
-                for (stage in shapingOrder) {
-                    when (stage) {
-                        "calt" -> TraceRow("calt", trace.afterCalt)
-                        "pos" -> TraceRow("pos", trace.afterPos)
-                        "liga" -> TraceRow("liga", trace.afterLiga)
+
+                if (trace.steps.isNotEmpty()) {
+                    trace.steps.forEachIndexed { stepIdx, step ->
+                        TraceStepCard(step = step, stepIndex = stepIdx)
+                    }
+                } else {
+                    TraceRow("Raw", trace.raw)
+                    for (stage in shapingOrder) {
+                        when (stage) {
+                            "calt" -> TraceRow("calt", trace.afterCalt)
+                            "pos" -> TraceRow("pos", trace.afterPos)
+                            "liga" -> TraceRow("liga", trace.afterLiga)
+                        }
                     }
                 }
             }
+
             StudioToneBadge(
-                text = "Direction: ${traces.first().direction.name}",
+                text = "Direction: ${activeTraces.first().direction.name}",
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+        }
+    }
+}
+
+@Composable
+private fun TraceStepCard(
+    step: TraceStep,
+    stepIndex: Int
+) {
+    val stageLower = step.stage.lowercase()
+    val isPosStage = stageLower in setOf("kern", "mark", "mkmk", "curs", "pos_adj", "gpos")
+    val isSubStage = stageLower in setOf("ccmp", "calt", "rclt", "liga", "rlig", "clig", "dlig", "pos", "gsub")
+    val badgeBg = when {
+        isPosStage -> MaterialTheme.colorScheme.tertiaryContainer
+        isSubStage -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHighest
+    }
+    val badgeFg = when {
+        isPosStage -> MaterialTheme.colorScheme.onTertiaryContainer
+        isSubStage -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${stepIndex + 1}.",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                StudioToneBadge(
+                    text = step.stage,
+                    containerColor = badgeBg,
+                    contentColor = badgeFg
+                )
+                step.ruleId?.takeIf { it.isNotBlank() }?.let { rid ->
+                    StudioToneBadge(
+                        text = rid,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+            if (step.detail.isNotBlank()) {
+                Text(
+                    text = step.detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                text = step.tokens.ifEmpty { listOf("—") }.joinToString("  ·  "),
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurface
             )
         }
     }

@@ -1,5 +1,6 @@
 package com.glyphrstudio.mobile.fontio
 
+import com.glyphrstudio.mobile.core.geometry.BooleanOps
 import com.glyphrstudio.mobile.core.geometry.ShapeOps
 import com.glyphrstudio.mobile.core.geometry.ShapeResolver
 import com.glyphrstudio.mobile.core.model.GlyphData
@@ -116,7 +117,14 @@ object Gs2ToFontFlux {
         val resolvedPaths: List<PathData> = cg.glyphData?.let { gd ->
             ShapeResolver.resolvePaths(gd, project)
         }.orEmpty()
-        val normalizedPaths = ShapeOps.normalizeWindingForFormat(resolvedPaths, format)
+        val (closedPaths, openPaths) = resolvedPaths.partition { it.isClosed }
+        val mergedClosed = if (project.settings.app.exportRemoveOverlap && closedPaths.size >= 2) {
+            val unioned = runCatching { BooleanOps.union(closedPaths) }.getOrElse { closedPaths }
+            if (unioned.isEmpty()) closedPaths else unioned
+        } else {
+            closedPaths
+        }
+        val normalizedPaths = ShapeOps.normalizeWindingForFormat(mergedClosed, format) + openPaths
 
         put("contours", buildJsonArray {
             var emitted = false
@@ -132,7 +140,8 @@ object Gs2ToFontFlux {
                         put("x", x0)
                         put("y", y0)
                     })
-                    for (i in pts.indices) {
+                    val segCount = if (path.isClosed) pts.size else (pts.size - 1)
+                    for (i in 0 until segCount) {
                         val a = pts[i]
                         val b = pts[(i + 1) % pts.size]
                         val ex = b.p.coord.x.roundToInt()

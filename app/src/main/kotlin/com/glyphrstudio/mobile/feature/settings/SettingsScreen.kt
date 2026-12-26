@@ -737,7 +737,7 @@ private fun AboutCard(vm: StudioViewModel) {
         ) {
             Text("About", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(
-                "Glyphr Mobile v0.5.1",
+                "Glyphr Mobile v0.5.2",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface
@@ -1349,6 +1349,43 @@ private fun ExportCard(
                         color = rowFg.copy(alpha = 0.88f)
                     )
                 }
+            }
+            val removeOverlap = project.settings.app.exportRemoveOverlap
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                    .clickable {
+                        vm.updateProject {
+                            it.copy(
+                                settings = it.settings.copy(
+                                    app = it.settings.app.copy(exportRemoveOverlap = !removeOverlap)
+                                )
+                            )
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Remove overlap on export",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = removeOverlap,
+                    onCheckedChange = { v ->
+                        vm.updateProject {
+                            it.copy(
+                                settings = it.settings.copy(
+                                    app = it.settings.app.copy(exportRemoveOverlap = v)
+                                )
+                            )
+                        }
+                    }
+                )
             }
             val baseFile = font.family.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Font" }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

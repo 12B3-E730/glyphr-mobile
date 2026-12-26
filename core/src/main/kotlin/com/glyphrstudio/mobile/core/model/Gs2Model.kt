@@ -285,6 +285,7 @@ data class AppSettings(
     val exportPositionalAlternatives: Boolean = true,
     val exportKerning: Boolean = true,
     val exportUneditedItems: Boolean = true,
+    val exportRemoveOverlap: Boolean = true,
     val guides: GuideSettings = GuideSettings(),
     val livePreviews: List<JsonObject> = emptyList()
 )
@@ -363,7 +364,9 @@ data class GlyphData(
     val gsubExcludeBacktrack: String = "",
     val gsubExcludeLookahead: String = "",
     val contextual: ContextualRuleData? = null,
-    val positional: PositionalRuleData? = null
+    val positional: PositionalRuleData? = null,
+    val lsbLink: String? = null,
+    val rsbLink: String? = null
 ) {
     val effectiveGsubSlots: List<String>
         get() = gsubPattern.ifEmpty { gsub.map { "0x${it.toString(16).uppercase()}" } }
@@ -427,7 +430,8 @@ data class PathData(
     val pathPoints: List<PathPointData> = emptyList(),
     val winding: Int = 0,
     val visible: Boolean = true,
-    val locked: Boolean = false
+    val locked: Boolean = false,
+    val isClosed: Boolean = true
 ) : GlyphShapeData
 
 @Serializable

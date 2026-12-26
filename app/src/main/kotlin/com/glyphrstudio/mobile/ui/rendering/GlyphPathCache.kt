@@ -89,7 +89,8 @@ class GlyphPathCache(maxEntries: Int = 1024) {
             val pts = pathData.pathPoints
             if (pts.size < 2) return
             target.moveTo(pts[0].p.coord.x.toFloat(), pts[0].p.coord.y.toFloat())
-            for (i in pts.indices) {
+            val segCount = if (pathData.isClosed) pts.size else (pts.size - 1)
+            for (i in 0 until segCount) {
                 val a = pts[i]
                 val b = pts[(i + 1) % pts.size]
                 if (!a.h2.use && !b.h1.use) {
@@ -105,7 +106,9 @@ class GlyphPathCache(maxEntries: Int = 1024) {
                     )
                 }
             }
-            target.close()
+            if (pathData.isClosed) {
+                target.close()
+            }
         }
     }
 }

@@ -37,21 +37,30 @@ import androidx.compose.ui.unit.dp
 import com.glyphrstudio.mobile.core.model.ScaleAnchor
 import com.glyphrstudio.mobile.ui.designsystem.StudioSegmentedGroup
 import com.glyphrstudio.mobile.ui.designsystem.StudioToneBadge
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Shared rotation state for the non-modal floating [RotatePanel] inside Draw Studio.
+ * Shared rotation and slant/shear state for the non-modal floating [RotatePanel] inside Draw Studio.
  * Positive [angleDeg] rotates clockwise (matching GS2 / ShapeOps.rotate convention).
  */
 data class RotateSpec(
     val angleDeg: Double = 0.0,
+    val slantDeg: Double = 0.0,
     val anchor: ScaleAnchor = ScaleAnchor.CENTER
 ) {
-    val isIdentity: Boolean get() = abs(angleDeg) < 1e-3
+    val isIdentity: Boolean get() = abs(angleDeg) < 1e-3 && abs(slantDeg) < 1e-3
 }
 
 private val ROTATE_PRESETS = listOf(-90.0, -45.0, -15.0, 0.0, 15.0, 45.0, 90.0, 180.0)
+private val SLANT_PRESETS = listOf(-12.0, -8.0, 0.0, 8.0, 12.0)
+
+private fun formatDeg(deg: Double): String {
+    val rounded = deg.roundToInt()
+    val body = if (abs(deg - rounded) < 0.05) rounded.toString() else String.format(Locale.US, "%.1f", deg)
+    return "${if (deg > 0.05) "+" else ""}$body°"
+}
 
 @Composable
 fun RotatePanel(
@@ -65,6 +74,7 @@ fun RotatePanel(
     modifier: Modifier = Modifier
 ) {
     var editingAngle by remember { mutableStateOf(false) }
+    var editingSlant by remember { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -156,6 +166,69 @@ fun RotatePanel(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Slant / Shear",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(SLANT_PRESETS) { preset ->
+                        val active = abs(spec.slantDeg - preset) < 0.25
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (active) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onSpecChange(spec.copy(slantDeg = preset)) }
+                        ) {
+                            Text(
+                                text = "${preset.roundToInt()}°",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                color = if (active) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Slant", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                Slider(
+                    value = spec.slantDeg.toFloat().coerceIn(-30f, 30f),
+                    onValueChange = { v -> onSpecChange(spec.copy(slantDeg = v.roundToInt().toDouble())) },
+                    valueRange = -30f..30f,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { editingSlant = true }
+                ) {
+                    Text(
+                        text = formatDeg(spec.slantDeg),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             StudioSegmentedGroup(
                 options = listOf("Base", "Center", "Origin"),
                 selectedIndex = when (spec.anchor) {
@@ -214,6 +287,39 @@ fun RotatePanel(
                 }) { Text("Set") }
             },
             dismissButton = { TextButton(onClick = { editingAngle = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (editingSlant) {
+        var txt by remember(spec.slantDeg) {
+            val rounded = spec.slantDeg.roundToInt()
+            mutableStateOf(
+                if (abs(spec.slantDeg - rounded) < 0.05) rounded.toString()
+                else String.format(Locale.US, "%.1f", spec.slantDeg)
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { editingSlant = false },
+            title = { Text("Slant / shear angle (deg)") },
+            text = {
+                OutlinedTextField(
+                    value = txt,
+                    onValueChange = { txt = it },
+                    singleLine = true,
+                    suffix = { Text("°") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    txt.trim().toDoubleOrNull()?.let { deg ->
+                        onSpecChange(spec.copy(slantDeg = deg.coerceIn(-30.0, 30.0)))
+                    }
+                    editingSlant = false
+                }) { Text("Set") }
+            },
+            dismissButton = { TextButton(onClick = { editingSlant = false }) { Text("Cancel") } }
         )
     }
 }

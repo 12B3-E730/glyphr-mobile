@@ -1,5 +1,6 @@
 package com.glyphrstudio.mobile.core.shaper
 
+import com.glyphrstudio.mobile.core.model.GlyphAnchorData
 import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
 import com.glyphrstudio.mobile.core.model.JoiningType
@@ -7,6 +8,14 @@ import com.glyphrstudio.mobile.core.model.RulePattern
 import com.glyphrstudio.mobile.core.model.WritingDirection
 import com.glyphrstudio.mobile.core.model.canonicalGlyphId
 import com.glyphrstudio.mobile.core.model.parseCodePointToken
+import kotlin.math.abs
+
+data class TraceStep(
+    val stage: String,
+    val ruleId: String?,
+    val detail: String,
+    val tokens: List<String>
+)
 
 data class ShapedGlyph(
     val tokenId: String,
@@ -25,7 +34,8 @@ data class ShapingTrace(
     val afterCalt: List<String>,
     val afterPos: List<String>,
     val afterLiga: List<String>,
-    val direction: WritingDirection
+    val direction: WritingDirection,
+    val steps: List<TraceStep> = emptyList()
 )
 
 /**
@@ -38,10 +48,37 @@ data class ShapingTrace(
  */
 object ScriptShaper {
 
+    val CORE_DEBUG_FEATURES: List<String> = listOf(
+        "liga", "rlig", "clig", "dlig", "calt", "rclt", "kern", "mark", "mkmk", "curs", "vert"
+    )
+
+    val ALL_DEBUG_FEATURES: List<String> = buildList {
+        addAll(CORE_DEBUG_FEATURES)
+        for (i in 1..20) add("ss${i.toString().padStart(2, '0')}")
+        for (i in 1..99) add("cv${i.toString().padStart(2, '0')}")
+    }
+
+    private val ALT_FEATURE_TAGS: Set<String> = buildSet {
+        for (i in 1..20) add("ss${i.toString().padStart(2, '0')}")
+        for (i in 1..99) add("cv${i.toString().padStart(2, '0')}")
+        add("vert")
+        add("vrt2")
+    }
+
     private val defaultBoundaries = setOf(
         ' ', '\t', '\n', '\r', '\u00A0', '.', ',', '!', '?', ';', ':',
         '(', ')', '[', ']', '{', '}', '"', '\'', '-', '–', '—'
     ).map { it.code }.toSet()
+
+    fun resolveProjectClasses(project: GlyphrProject): Map<String, List<Int>> =
+        resolveClasses(project)
+
+    fun kernValueForPair(
+        leftCp: Int,
+        rightCp: Int,
+        project: GlyphrProject,
+        classes: Map<String, List<Int>> = resolveProjectClasses(project)
+    ): Double = kernValue(leftCp, rightCp, project, classes)
 
     private fun resolveClasses(project: GlyphrProject): Map<String, List<Int>> {
         if (project.neography.classExpressions.isEmpty()) return project.neography.classes
@@ -67,15 +104,39 @@ object ScriptShaper {
     private fun isItemToken(tok: String): Boolean =
         tok.startsWith("liga-") || tok.startsWith("calt-") || tok.startsWith("pos-") || tok.startsWith("comp-")
 
-    fun shapeLine(line: String, project: GlyphrProject,
-                  enableCalt: Boolean = true,
-                  enablePos: Boolean = true,
-                  enableLiga: Boolean = true,
-                  enableKern: Boolean = true
+    fun shapeLine(
+        line: String,
+        project: GlyphrProject,
+        enableCalt: Boolean = true,
+        enablePos: Boolean = true,
+        enableLiga: Boolean = true,
+        enableKern: Boolean = true,
+        enabledFeatures: Set<String>? = null
     ): Pair<List<ShapedGlyph>, ShapingTrace> {
         val codePoints = line.codePoints().toArray().toList()
         val raw = codePoints.map { String(Character.toChars(it)) }
         val classes = resolveClasses(project)
+        val featSet = enabledFeatures?.map { it.lowercase() }?.toSet()
+        val isRtl = project.neography.writingDirection == WritingDirection.RTL
+        val caltActive = if (featSet != null) {
+            if (isRtl) "rclt" in featSet else "calt" in featSet
+        } else {
+            enableCalt
+        }
+        val posActive = enablePos
+        val ligaActive = enableLiga
+        val kernActive = if (featSet != null) enableKern && "kern" in featSet else enableKern
+        val markActive = featSet != null && "mark" in featSet
+        val mkmkActive = featSet != null && "mkmk" in featSet
+        val cursActive = featSet != null && "curs" in featSet
+
+        val steps = mutableListOf<TraceStep>()
+        steps += TraceStep(
+            stage = "Input",
+            ruleId = null,
+            detail = "${raw.size} code point${if (raw.size == 1) "" else "s"}",
+            tokens = raw
+        )
 
         var tokens = raw
         var afterCalt = tokens
@@ -84,45 +145,200 @@ object ScriptShaper {
 
         for (stage in project.neography.shapingOrder) {
             when (stage) {
-                "calt" -> if (enableCalt) {
-                    tokens = applyContextual(tokens, project, classes)
+                "calt" -> if (caltActive) {
+                    tokens = applyContextualWithTrace(tokens, project, classes, if (isRtl) "rclt" else "calt", steps)
                     afterCalt = tokens
                 }
-                "pos" -> if (enablePos) {
-                    tokens = applyPositional(tokens, project)
+                "pos" -> if (posActive) {
+                    tokens = applyPositionalWithTrace(tokens, project, steps)
                     afterPos = tokens
                 }
-                "liga" -> if (enableLiga) {
-                    tokens = applyLigatures(tokens, project, classes)
+                "liga" -> if (ligaActive) {
+                    tokens = applyLigaturesWithTrace(tokens, project, classes, featSet, steps)
                     afterLiga = tokens
                 }
             }
         }
-        if (afterCalt === raw && enableCalt) afterCalt = tokens
-        if (afterPos === raw && enablePos) afterPos = tokens
-        if (afterLiga === raw && enableLiga) afterLiga = tokens
+        if (afterCalt === raw && caltActive) afterCalt = tokens
+        if (afterPos === raw && posActive) afterPos = tokens
+        if (afterLiga === raw && ligaActive) afterLiga = tokens
+
+        val baseCps = tokens.map { resolveBaseCodePoint(it, project, classes) }
+
+        if (featSet != null && project.components.isNotEmpty()) {
+            val activeAltTags = ALT_FEATURE_TAGS.filter { it in featSet }
+            if (activeAltTags.isNotEmpty()) {
+                val altTokens = tokens.toMutableList()
+                for (i in altTokens.indices) {
+                    val tok = altTokens[i]
+                    val glyph = resolveGlyph(tok, project)
+                    val cp = baseCps[i]
+                    val candidateBases = buildList {
+                        glyph?.name?.takeIf { it.isNotBlank() }?.let(::add)
+                        cp?.let { c ->
+                            val hex = c.toString(16).uppercase()
+                            add(if (c <= 0xFFFF) "uni${hex.padStart(4, '0')}" else "u${hex.padStart(6, '0')}")
+                        }
+                        if (!isItemToken(tok) && tok.isNotEmpty()) add(tok)
+                        if (isItemToken(tok)) add(tok)
+                    }
+                    for (tag in activeAltTags) {
+                        val altComp = project.components.values.firstOrNull { comp ->
+                            candidateBases.any { base ->
+                                val target = "$base.$tag"
+                                comp.name.equals(target, ignoreCase = true) ||
+                                    comp.id.equals("comp-$target", ignoreCase = true) ||
+                                    comp.id.equals(target, ignoreCase = true)
+                            }
+                        }
+                        if (altComp != null) {
+                            altTokens[i] = altComp.id
+                            steps += TraceStep(
+                                stage = tag,
+                                ruleId = altComp.id,
+                                detail = "$tok -> ${altComp.name.ifBlank { altComp.id }}",
+                                tokens = altTokens.toList()
+                            )
+                            break
+                        }
+                    }
+                }
+                tokens = altTokens
+            }
+        }
+
+        val seqDeltas = Array(tokens.size) { idx ->
+            if (kernActive) sequenceAdjustments(tokens, idx, project, classes) else Triple(0.0, 0.0, 0.0)
+        }
+        val xOffsets = DoubleArray(tokens.size) { seqDeltas[it].first }
+        val yOffsets = DoubleArray(tokens.size) { seqDeltas[it].second }
+        val pairKerns = DoubleArray(tokens.size)
+
+        if (kernActive) {
+            for (idx in tokens.indices) {
+                val baseCp = baseCps[idx] ?: continue
+                val nextBaseCp = baseCps.getOrNull(idx + 1) ?: continue
+                val match = kernMatch(baseCp, nextBaseCp, project, classes)
+                if (match != null) {
+                    pairKerns[idx] = match.second
+                    if (abs(match.second) > 1e-6 || abs(match.third) > 1e-6) {
+                        val dText = if (match.second >= 0.0) "+${match.second}" else "${match.second}"
+                        steps += TraceStep(
+                            stage = "kern",
+                            ruleId = match.first,
+                            detail = "${tokens[idx]}+${tokens[idx + 1]} ($dText)",
+                            tokens = tokens
+                        )
+                    }
+                }
+            }
+        }
+
+        if ((cursActive || markActive || mkmkActive) && project.neography.anchors.isNotEmpty()) {
+            fun anchorsFor(idx: Int): List<GlyphAnchorData> {
+                val tok = tokens[idx]
+                val g = resolveGlyph(tok, project)
+                val byId = g?.id?.let { project.neography.anchors[it] }
+                if (!byId.isNullOrEmpty()) return byId
+                val byTok = project.neography.anchors[tok]
+                if (!byTok.isNullOrEmpty()) return byTok
+                val cp = baseCps[idx] ?: return emptyList()
+                return project.neography.anchors[canonicalGlyphId(cp)].orEmpty()
+            }
+
+            val anchorLists = List(tokens.size, ::anchorsFor)
+            val isMarkFlags = BooleanArray(tokens.size) { idx ->
+                anchorLists[idx].any { it.resolvedKind == "mark" }
+            }
+
+            if (cursActive) {
+                var cursShiftY = 0.0
+                for (i in 0 until tokens.lastIndex) {
+                    val exit = anchorLists[i].firstOrNull { it.resolvedKind == "exit" }
+                    val entry = anchorLists[i + 1].firstOrNull { it.resolvedKind == "entry" }
+                    if (exit != null && entry != null) {
+                        val deltaY = exit.y - entry.y
+                        cursShiftY += deltaY
+                        yOffsets[i + 1] += cursShiftY
+                        steps += TraceStep(
+                            stage = "curs",
+                            ruleId = "curs",
+                            detail = "${tokens[i]}->${tokens[i + 1]} (dy=$deltaY)",
+                            tokens = tokens
+                        )
+                    } else {
+                        cursShiftY = 0.0
+                    }
+                }
+            }
+
+            if (markActive || mkmkActive) {
+                for (i in tokens.indices) {
+                    if (!isMarkFlags[i]) continue
+                    val markAnchors = anchorLists[i].filter { it.resolvedKind == "mark" }
+                    val prevIdx = i - 1
+                    if (mkmkActive && prevIdx >= 0 && isMarkFlags[prevIdx]) {
+                        val prevAnchors = anchorLists[prevIdx].filter { it.resolvedKind == "base" }
+                        val matchPair = markAnchors.firstNotNullOfOrNull { mk ->
+                            val cleanName = mk.name.removePrefix("_")
+                            prevAnchors.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }?.let { it to mk }
+                        }
+                        if (matchPair != null) {
+                            val (prevBase, mk) = matchPair
+                            val dx = prevBase.x - mk.x
+                            val dy = prevBase.y - mk.y
+                            xOffsets[i] += xOffsets[prevIdx] + dx
+                            yOffsets[i] += yOffsets[prevIdx] + dy
+                            steps += TraceStep(
+                                stage = "mkmk",
+                                ruleId = "mkmk:${mk.name}",
+                                detail = "${tokens[prevIdx]}+${tokens[i]} (dx=$dx, dy=$dy)",
+                                tokens = tokens
+                            )
+                            continue
+                        }
+                    }
+                    if (markActive) {
+                        var bIdx = prevIdx
+                        while (bIdx >= 0 && isMarkFlags[bIdx]) bIdx--
+                        if (bIdx >= 0) {
+                            val baseAnchors = anchorLists[bIdx].filter { it.resolvedKind == "base" }
+                            val matchPair = markAnchors.firstNotNullOfOrNull { mk ->
+                                val cleanName = mk.name.removePrefix("_")
+                                baseAnchors.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }?.let { it to mk }
+                            }
+                            if (matchPair != null) {
+                                val (baseAnchor, mk) = matchPair
+                                val dx = baseAnchor.x - mk.x
+                                val dy = baseAnchor.y - mk.y
+                                xOffsets[i] += dx
+                                yOffsets[i] += yOffsets[bIdx] + dy
+                                steps += TraceStep(
+                                    stage = "mark",
+                                    ruleId = "mark:${mk.name}",
+                                    detail = "${tokens[bIdx]}+${tokens[i]} (dx=$dx, dy=$dy)",
+                                    tokens = tokens
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         val glyphs = tokens.mapIndexed { idx, tok ->
             val glyph = resolveGlyph(tok, project)
-            val baseCp = resolveBaseCodePoint(tok, project, classes)
-            val nextBaseCp = tokens.getOrNull(idx + 1)?.let { resolveBaseCodePoint(it, project, classes) }
-            val seqDelta = if (enableKern) sequenceAdjustments(tokens, idx, project, classes) else Triple(0.0, 0.0, 0.0)
-            val pairKern = if (enableKern && baseCp != null && nextBaseCp != null) {
-                kernValue(baseCp, nextBaseCp, project, classes)
-            } else {
-                0.0
-            }
             val rawAdv = glyph?.advanceWidth ?: project.settings.font.resolvedDefaultAdvanceWidth()
             // Negative advanceWidth moves the shaping cursor backward without clamping.
             ShapedGlyph(
                 tokenId = tok,
                 glyph = glyph,
-                baseCodePoint = baseCp,
-                xAdvance = rawAdv + seqDelta.third,
-                kernAfter = pairKern,
+                baseCodePoint = baseCps[idx],
+                xAdvance = rawAdv + seqDeltas[idx].third,
+                kernAfter = pairKerns[idx],
                 lineIndex = 0,
-                xOffset = seqDelta.first,
-                yOffset = seqDelta.second
+                xOffset = xOffsets[idx],
+                yOffset = yOffsets[idx]
             )
         }
 
@@ -131,7 +347,8 @@ object ScriptShaper {
             afterCalt = afterCalt,
             afterPos = afterPos,
             afterLiga = afterLiga,
-            direction = project.neography.writingDirection
+            direction = project.neography.writingDirection,
+            steps = steps
         )
         return glyphs to trace
     }
@@ -142,7 +359,8 @@ object ScriptShaper {
         enableCalt: Boolean = true,
         enablePos: Boolean = true,
         enableLiga: Boolean = true,
-        enableKern: Boolean = true
+        enableKern: Boolean = true,
+        enabledFeatures: Set<String>? = null
     ): Pair<List<List<ShapedGlyph>>, List<ShapingTrace>> {
         val dir = project.neography.writingDirection
         val lines = text.split('\n')
@@ -150,7 +368,7 @@ object ScriptShaper {
         val traces = mutableListOf<ShapingTrace>()
 
         lines.forEachIndexed { lineIdx, line ->
-            val (shaped, trace) = shapeLine(line, project, enableCalt, enablePos, enableLiga, enableKern)
+            val (shaped, trace) = shapeLine(line, project, enableCalt, enablePos, enableLiga, enableKern, enabledFeatures)
             val directed = when (dir) {
                 WritingDirection.RTL -> shaped.reversed()
                 else -> shaped
@@ -165,6 +383,20 @@ object ScriptShaper {
         tokens: List<String>,
         project: GlyphrProject,
         classes: Map<String, List<Int>> = resolveClasses(project)
+    ): List<String> = applyContextualWithTrace(
+        tokens = tokens,
+        project = project,
+        classes = classes,
+        stageLabel = if (project.neography.writingDirection == WritingDirection.RTL) "rclt" else "calt",
+        steps = null
+    )
+
+    private fun applyContextualWithTrace(
+        tokens: List<String>,
+        project: GlyphrProject,
+        classes: Map<String, List<Int>>,
+        stageLabel: String,
+        steps: MutableList<TraceStep>?
     ): List<String> {
         val calts = project.contextualAlternatives.values.toList()
         if (calts.isEmpty()) return tokens
@@ -224,14 +456,30 @@ object ScriptShaper {
                     val afterCps = (i + 1 until result.size).mapNotNull { resolveBaseCodePoint(result[it], project, classes) }
                     if (RulePattern.matchesLookaheadExclusion(data.excludeLookahead, afterCps, classes)) continue
                 }
+                val prev = result[i]
                 result[i] = rule.id
+                steps?.add(
+                    TraceStep(
+                        stage = stageLabel,
+                        ruleId = rule.id,
+                        detail = "$prev -> ${rule.id}",
+                        tokens = result.toList()
+                    )
+                )
                 break
             }
         }
         return result
     }
 
-    fun applyPositional(tokens: List<String>, project: GlyphrProject): List<String> {
+    fun applyPositional(tokens: List<String>, project: GlyphrProject): List<String> =
+        applyPositionalWithTrace(tokens, project, steps = null)
+
+    private fun applyPositionalWithTrace(
+        tokens: List<String>,
+        project: GlyphrProject,
+        steps: MutableList<TraceStep>?
+    ): List<String> {
         val posItems = project.positionalAlternatives.values.toList()
         if (posItems.isEmpty()) return tokens
         val customBounds = project.neography.customBoundaries.map { it.code }.toSet()
@@ -275,7 +523,18 @@ object ScriptShaper {
             val joinSelf = joiningOf(cp)
             if (joinSelf == JoiningType.NON) {
                 posItems.firstOrNull { it.positional?.target == cp && normalizeTag(it.positional.position) == "isol" }
-                    ?.let { result[i] = it.id }
+                    ?.let { matchedPos ->
+                        val prev = result[i]
+                        result[i] = matchedPos.id
+                        steps?.add(
+                            TraceStep(
+                                stage = "isol",
+                                ruleId = matchedPos.id,
+                                detail = "$prev -> ${matchedPos.id} (isol)",
+                                tokens = result.toList()
+                            )
+                        )
+                    }
                 continue
             }
             var pi = i - 1
@@ -301,7 +560,18 @@ object ScriptShaper {
                 else -> "isol"
             }
             posItems.firstOrNull { it.positional?.target == cp && normalizeTag(it.positional.position) == tag }
-                ?.let { result[i] = it.id }
+                ?.let { matchedPos ->
+                    val prev = result[i]
+                    result[i] = matchedPos.id
+                    steps?.add(
+                        TraceStep(
+                            stage = tag,
+                            ruleId = matchedPos.id,
+                            detail = "$prev -> ${matchedPos.id} ($tag)",
+                            tokens = result.toList()
+                        )
+                    )
+                }
         }
         return result
     }
@@ -310,10 +580,24 @@ object ScriptShaper {
         tokens: List<String>,
         project: GlyphrProject,
         classes: Map<String, List<Int>> = resolveClasses(project)
+    ): List<String> = applyLigaturesWithTrace(tokens, project, classes, enabledFeatures = null, steps = null)
+
+    private fun applyLigaturesWithTrace(
+        tokens: List<String>,
+        project: GlyphrProject,
+        classes: Map<String, List<Int>>,
+        enabledFeatures: Set<String>?,
+        steps: MutableList<TraceStep>?
     ): List<String> {
+        fun isFeatureAllowed(ligId: String): Boolean {
+            if (enabledFeatures == null) return true
+            val tag = project.neography.ligatureFeatures[ligId]?.lowercase() ?: "liga"
+            return tag == "ccmp" || tag in enabledFeatures
+        }
         val multRules = project.ligatures.values
-            .filter { it.effectiveGsubSlots.size == 1 && it.gsubOut.isNotEmpty() }
+            .filter { it.effectiveGsubSlots.size == 1 && it.gsubOut.isNotEmpty() && isFeatureAllowed(it.id) }
         val ligas = project.ligatures.values
+            .filter { isFeatureAllowed(it.id) }
             .map { it to it.effectiveGsubSlots }
             .filter { it.second.size >= 2 }
             .sortedByDescending { it.second.size }
@@ -356,7 +640,19 @@ object ScriptShaper {
                 }
             }
             if (matched != null) {
-                out += matched.first.id
+                val lig = matched.first
+                val tag = project.neography.ligatureFeatures[lig.id]?.lowercase() ?: "liga"
+                val srcStr = tokens.subList(i, i + matched.second.size).joinToString("")
+                out += lig.id
+                val snap = out + tokens.subList(i + matched.second.size, tokens.size)
+                steps?.add(
+                    TraceStep(
+                        stage = tag,
+                        ruleId = lig.id,
+                        detail = "$srcStr -> ${lig.id}",
+                        tokens = snap
+                    )
+                )
                 i += matched.second.size
             } else {
                 val tok = tokens[i]
@@ -364,10 +660,21 @@ object ScriptShaper {
                     multRules.firstOrNull { RulePattern.matchesSlot(it.effectiveGsubSlots[0], tok.codePointAt(0), classes) }
                 } else null
                 if (mult != null) {
-                    for (outTok in mult.gsubOut) {
+                    val inserted = mult.gsubOut.map { outTok ->
                         val cp = parseCodePointToken(outTok)
-                        out += if (cp != null) String(Character.toChars(cp)) else outTok
+                        if (cp != null) String(Character.toChars(cp)) else outTok
                     }
+                    out.addAll(inserted)
+                    val tag = project.neography.ligatureFeatures[mult.id]?.lowercase() ?: "liga"
+                    val snap = out + tokens.subList(i + 1, tokens.size)
+                    steps?.add(
+                        TraceStep(
+                            stage = tag,
+                            ruleId = mult.id,
+                            detail = "$tok -> ${inserted.joinToString(" ")}",
+                            tokens = snap
+                        )
+                    )
                 } else {
                     out += tok
                 }
@@ -378,7 +685,7 @@ object ScriptShaper {
     }
 
     fun resolveGlyph(token: String, project: GlyphrProject): GlyphData? {
-        if (isItemToken(token)) {
+        if (isItemToken(token) || (token.contains('.') && token in project.components)) {
             return project.getItem(token)
         }
         if (token.isEmpty()) return null
@@ -415,9 +722,17 @@ object ScriptShaper {
         rightCp: Int,
         project: GlyphrProject,
         classes: Map<String, List<Int>>
-    ): Double {
-        var matched = 0.0
-        for (kg in project.kerning.values) {
+    ): Double = kernMatch(leftCp, rightCp, project, classes)?.second ?: 0.0
+
+    private fun kernMatch(
+        leftCp: Int,
+        rightCp: Int,
+        project: GlyphrProject,
+        classes: Map<String, List<Int>>
+    ): Triple<String, Double, Double>? {
+        var matched: Triple<String, Double, Double>? = null
+        var prevNonZero = 0.0
+        for ((ruleId, kg) in project.kerning) {
             if (kg.isContextualOrSequence) continue
             if (kg.featureTag.equals("vkrn", ignoreCase = true)) continue
             val lGroup = if (kg.sequence.size == 2) listOf(kg.sequence[0]) else kg.leftGroup
@@ -427,7 +742,10 @@ object ScriptShaper {
                 rGroup.any { RulePattern.matchesSlot(it, rightCp, classes) }
             ) {
                 // Last-wins matches OpenTypeCompiler pairMap overwrite order.
-                matched = kg.value + kg.deltaAdvance
+                val v = kg.value + kg.deltaAdvance
+                val prior = prevNonZero
+                if (abs(v) > 1e-6) prevNonZero = v
+                matched = Triple(ruleId, v, prior)
             }
         }
         return matched
