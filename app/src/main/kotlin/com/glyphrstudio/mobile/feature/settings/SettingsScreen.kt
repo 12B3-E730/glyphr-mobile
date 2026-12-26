@@ -737,7 +737,7 @@ private fun AboutCard(vm: StudioViewModel) {
         ) {
             Text("About", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(
-                "Glyphr Mobile v0.5.0",
+                "Glyphr Mobile v0.5.1",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface

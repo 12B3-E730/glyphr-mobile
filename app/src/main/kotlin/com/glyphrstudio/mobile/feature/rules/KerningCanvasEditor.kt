@@ -62,6 +62,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
@@ -85,6 +87,7 @@ import com.glyphrstudio.mobile.ui.designsystem.StudioToneBadge
 import com.glyphrstudio.mobile.ui.rendering.GlyphPathCache
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 private fun formatSignedUnits(v: Double): String {
     val r = (v * 10.0).roundToInt() / 10.0
@@ -174,8 +177,58 @@ private fun pickDefaultPairTokens(project: GlyphrProject): Pair<String, String> 
     return first to second
 }
 
+private fun pickReferenceGlyph(project: GlyphrProject, fallback: GlyphData? = null): GlyphData? {
+    val drawn = project.glyphs.values
+        .filter { it.shapes.isNotEmpty() && (it.codePoint ?: 0) > 0 }
+        .sortedBy { it.codePoint ?: Int.MAX_VALUE }
+    return drawn.firstOrNull { fallback == null || it.id != fallback.id } ?: drawn.firstOrNull() ?: fallback
+}
+
+private fun DrawScope.drawOverlaidGlyphs(
+    glyphs: List<GlyphData>,
+    project: GlyphrProject,
+    pathCache: GlyphPathCache,
+    revision: Long,
+    color: Color,
+    scale: Float,
+    strokePx: Float,
+    isGhost: Boolean = false,
+    positionFor: (GlyphData) -> Offset
+) {
+    val n = glyphs.size
+    if (n == 0) return
+    val baseFillAlpha = when {
+        isGhost -> (0.28f / sqrt(n.toFloat())).coerceIn(0.08f, 0.24f)
+        n == 1 -> 1f
+        else -> (0.58f / sqrt(n.toFloat())).coerceIn(0.08f, 0.34f)
+    }
+    val strokeAlpha = when {
+        isGhost -> (0.45f / sqrt(n.coerceAtMost(12).toFloat())).coerceIn(0.14f, 0.36f)
+        else -> (0.85f / sqrt(n.coerceAtMost(12).toFloat())).coerceIn(0.24f, 0.62f)
+    }
+    val fontStrokeWidth = (strokePx / scale.coerceAtLeast(0.005f)).coerceAtLeast(0.5f)
+    for (g in glyphs) {
+        val geo = pathCache.get(g.id, revision, g, project)
+        val pos = positionFor(g)
+        withTransform({
+            translate(left = pos.x, top = pos.y)
+            scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
+        }) {
+            drawPath(geo.path, color = color.copy(alpha = color.alpha * baseFillAlpha))
+            if (n > 1) {
+                drawPath(
+                    geo.path,
+                    color = color.copy(alpha = color.alpha * strokeAlpha),
+                    style = Stroke(width = fontStrokeWidth)
+                )
+            }
+        }
+    }
+}
+
 /**
  * Compact inline vector preview rendered inside Spacing & Kerning list cards.
+ * Always shows both sides and overlays every glyph from each side simultaneously at the seam.
  */
 @Composable
 fun KernPairPreviewCanvas(
@@ -192,8 +245,7 @@ fun KernPairPreviewCanvas(
     val leftTokens = remember(data.leftGroup, data.sequence) {
         when {
             data.leftGroup.isNotEmpty() -> data.leftGroup
-            data.sequence.size >= 2 -> listOf(data.sequence[0])
-            data.sequence.size == 1 -> listOf(data.sequence[0])
+            data.sequence.isNotEmpty() -> listOf(data.sequence[0])
             else -> emptyList()
         }
     }
@@ -204,14 +256,18 @@ fun KernPairPreviewCanvas(
             else -> emptyList()
         }
     }
-    val leftGlyph = remember(leftTokens, revision, classes) {
-        resolveSlotGlyphs(leftTokens, project, classes, universe, maxItems = 1).firstOrNull()
+    val leftGlyphs = remember(leftTokens, revision, classes) {
+        resolveSlotGlyphs(leftTokens, project, classes, universe, maxItems = 64)
     }
-    val rightGlyph = remember(rightTokens, revision, classes) {
-        resolveSlotGlyphs(rightTokens, project, classes, universe, maxItems = 1).firstOrNull()
+    val rightGlyphs = remember(rightTokens, revision, classes) {
+        resolveSlotGlyphs(rightTokens, project, classes, universe, maxItems = 64)
+    }
+    val refRightGlyph = remember(rightGlyphs, leftGlyphs, revision) {
+        if (rightGlyphs.isEmpty()) pickReferenceGlyph(project, leftGlyphs.firstOrNull()) else null
     }
     val primaryColor = MaterialTheme.colorScheme.onSurface
     val accentColor = MaterialTheme.colorScheme.primary
+    val ghostColor = MaterialTheme.colorScheme.onSurfaceVariant
     val posKernColor = Color(0xFF0284C7)
     val negKernColor = Color(0xFFEA580C)
     val guideColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
@@ -220,91 +276,81 @@ fun KernPairPreviewCanvas(
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
-        val lg = leftGlyph
-        val rg = rightGlyph
         val upm = font.upm.coerceAtLeast(100).toFloat()
         val asc = font.ascent.toFloat()
         val desc = font.descent.toFloat()
         val spanY = (asc - desc).coerceAtLeast(upm * 0.6f)
-        val delta = if (rg == null && data.deltaAdvance != 0.0) data.deltaAdvance else data.value
+        val delta = if (rightGlyphs.isEmpty() && data.deltaAdvance != 0.0) data.deltaAdvance else data.value
         val dx = data.deltaX.toFloat()
         val dy = data.deltaY.toFloat()
+        val effectiveRight = if (rightGlyphs.isNotEmpty()) rightGlyphs else listOfNotNull(refRightGlyph)
+        val rightIsRef = rightGlyphs.isEmpty()
 
-        if (isVertical && lg != null && rg != null) {
-            val lH = (lg.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat()
-            val rH = (rg.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat()
-            val totalH = (lH + rH + delta.toFloat()).coerceAtLeast(upm * 0.8f)
-            val scale = minOf((h * 0.82f) / totalH, (w * 0.65f) / upm)
+        if (isVertical && leftGlyphs.isNotEmpty() && effectiveRight.isNotEmpty()) {
+            val maxLH = leftGlyphs.maxOf { (it.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0) }.toFloat()
+            val maxRH = effectiveRight.maxOf { (it.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0) }.toFloat()
+            val totalH = (maxLH + maxRH + delta.toFloat()).coerceAtLeast(upm * 0.8f)
+            val scale = minOf((h * 0.82f) / totalH, (w * 0.65f) / upm).coerceAtLeast(0.005f)
             val cx = w * 0.5f
-            val topY = (h - totalH * scale) * 0.5f
+            val seamY = (h - totalH * scale) * 0.5f + maxLH * scale
+            val shiftedY = seamY + delta.toFloat() * scale
 
-            val lGeo = pathCache.get(lg.id, revision, lg, project)
-            val rGeo = pathCache.get(rg.id, revision, rg, project)
-            val lOffX = cx - (lg.advanceWidth.toFloat() * 0.5f) * scale
-            val rOffX = cx - (rg.advanceWidth.toFloat() * 0.5f) * scale
-            val lBaseY = topY + asc * scale
-            val rBaseY = topY + (lH + delta.toFloat() + asc) * scale
-
-            if (delta != 0.0) {
+            if (abs(delta) > 0.1) {
                 val bandColor = if (delta < 0) negKernColor.copy(alpha = 0.25f) else posKernColor.copy(alpha = 0.22f)
-                val yA = topY + lH * scale
-                val yB = topY + (lH + delta.toFloat()) * scale
-                drawRect(bandColor, Offset(4f, minOf(yA, yB)), Size(w - 8f, abs(yB - yA).coerceAtLeast(2f)))
+                drawRect(bandColor, Offset(4f, minOf(seamY, shiftedY)), Size(w - 8f, abs(shiftedY - seamY).coerceAtLeast(2f)))
             }
-            withTransform({
-                translate(left = lOffX, top = lBaseY)
-                scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-            }) { drawPath(lGeo.path, color = primaryColor) }
-            withTransform({
-                translate(left = rOffX + dx * scale, top = rBaseY - dy * scale)
-                scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-            }) { drawPath(rGeo.path, color = accentColor) }
+            drawOverlaidGlyphs(leftGlyphs, project, pathCache, revision, primaryColor, scale, 1.1f) { g ->
+                val gH = (g.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat()
+                val offX = cx - g.advanceWidth.toFloat() * 0.5f * scale + (if (rightIsRef) dx * scale else 0f)
+                val baseY = seamY - (gH - asc) * scale - (if (rightIsRef) dy * scale else 0f)
+                Offset(offX, baseY)
+            }
+            drawOverlaidGlyphs(effectiveRight, project, pathCache, revision, if (rightIsRef) ghostColor else accentColor, scale, 1.1f, isGhost = rightIsRef) { g ->
+                val offX = cx - g.advanceWidth.toFloat() * 0.5f * scale + (if (rightIsRef) 0f else dx * scale)
+                val baseY = shiftedY + asc * scale - (if (rightIsRef) 0f else dy * scale)
+                Offset(offX, baseY)
+            }
             return@Canvas
         }
 
-        val lAdv = (lg?.advanceWidth ?: font.resolvedDefaultAdvanceWidth()).toFloat()
-        val rAdv = (rg?.advanceWidth ?: font.resolvedDefaultAdvanceWidth()).toFloat()
-        val totalW = (if (rg != null) lAdv + delta.toFloat() + rAdv else lAdv + delta.toFloat()).coerceAtLeast(upm * 0.5f)
+        val defaultAdv = font.resolvedDefaultAdvanceWidth().toFloat()
+        val maxLAdv = leftGlyphs.maxOfOrNull { it.advanceWidth.toFloat() } ?: defaultAdv
+        val maxRAdv = effectiveRight.maxOfOrNull { it.advanceWidth.toFloat() } ?: defaultAdv
+        val totalW = (maxLAdv + delta.toFloat() + maxRAdv).coerceAtLeast(upm * 0.8f)
         val scale = minOf((h * 0.72f) / spanY, (w * 0.86f) / totalW).coerceAtLeast(0.005f)
-        val startX = (w - totalW * scale) * 0.5f
+        val seamX = (w - totalW * scale) * 0.5f + maxLAdv * scale
+        val shiftedRightX = seamX + delta.toFloat() * scale
         val baselineY = h * 0.5f + ((asc + desc) * 0.5f) * scale
 
-        // Baseline
         drawLine(guideColor, Offset(0f, baselineY), Offset(w, baselineY), strokeWidth = 1f)
 
-        // Kern gap/overlap highlight
-        if (rg != null && abs(delta) > 0.1) {
-            val xA = startX + lAdv * scale
-            val xB = startX + (lAdv + delta.toFloat()) * scale
+        if (abs(delta) > 0.1) {
             val bandColor = if (delta < 0) negKernColor.copy(alpha = 0.25f) else posKernColor.copy(alpha = 0.22f)
             drawRect(
                 color = bandColor,
-                topLeft = Offset(minOf(xA, xB), baselineY - asc * scale),
-                size = Size(abs(xB - xA).coerceAtLeast(2f), spanY * scale)
+                topLeft = Offset(minOf(seamX, shiftedRightX), baselineY - asc * scale),
+                size = Size(abs(shiftedRightX - seamX).coerceAtLeast(2f), spanY * scale)
             )
         }
 
-        if (lg != null) {
-            val lGeo = pathCache.get(lg.id, revision, lg, project)
-            val tx = if (rg == null) startX + dx * scale else startX
-            val ty = if (rg == null) baselineY - dy * scale else baselineY
-            withTransform({
-                translate(left = tx, top = ty)
-                scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-            }) {
-                drawPath(lGeo.path, color = primaryColor)
-            }
+        drawOverlaidGlyphs(leftGlyphs, project, pathCache, revision, primaryColor, scale, 1.1f) { g ->
+            val tx = seamX - g.advanceWidth.toFloat() * scale + (if (rightIsRef) dx * scale else 0f)
+            val ty = baselineY - (if (rightIsRef) dy * scale else 0f)
+            Offset(tx, ty)
         }
-        if (rg != null) {
-            val rGeo = pathCache.get(rg.id, revision, rg, project)
-            val rx = startX + (lAdv + delta.toFloat() + dx) * scale
-            val ry = baselineY - dy * scale
-            withTransform({
-                translate(left = rx, top = ry)
-                scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-            }) {
-                drawPath(rGeo.path, color = accentColor)
-            }
+        drawOverlaidGlyphs(
+            effectiveRight,
+            project,
+            pathCache,
+            revision,
+            if (rightIsRef) ghostColor else accentColor,
+            scale,
+            1.1f,
+            isGhost = rightIsRef
+        ) { g ->
+            val rx = shiftedRightX + (if (rightIsRef) 0f else dx * scale)
+            val ry = baselineY - (if (rightIsRef) 0f else dy * scale)
+            Offset(rx, ry)
         }
     }
 }
@@ -412,8 +458,6 @@ fun KerningCanvasDialog(
 
     var dragMode by remember { mutableIntStateOf(0) } // 0 = Kern/Adv, 1 = Shift XY
     var snapStep by remember { mutableIntStateOf(5) } // 1, 5, 10
-    var leftMemberIdx by remember(initialId, leftSlotsText) { mutableIntStateOf(0) }
-    var rightMemberIdx by remember(initialId, rightSlotsText) { mutableIntStateOf(0) }
     var pickerTarget by remember { mutableStateOf<String?>(null) } // "left" | "right" | "seq" | "back" | "ahead"
     var numericEditTarget by remember { mutableStateOf<String?>(null) } // "kern" | "dx" | "dy"
     var isDragging by remember { mutableStateOf(false) }
@@ -426,7 +470,7 @@ fun KerningCanvasDialog(
 
     val leftCandidates = remember(leftSlots, seqSlots, mode, revision, classes) {
         val src = if (mode == 2) seqSlots.take(1) else leftSlots
-        resolveSlotGlyphs(src, project, classes, universe, maxItems = 32)
+        resolveSlotGlyphs(src, project, classes, universe, maxItems = 128)
     }
     val rightCandidates = remember(rightSlots, seqSlots, mode, revision, classes) {
         val src = when (mode) {
@@ -434,21 +478,25 @@ fun KerningCanvasDialog(
             2 -> if (seqSlots.size >= 2) listOf(seqSlots[1]) else emptyList()
             else -> rightSlots
         }
-        resolveSlotGlyphs(src, project, classes, universe, maxItems = 32)
+        resolveSlotGlyphs(src, project, classes, universe, maxItems = 128)
     }
     val backPreviewGlyphs = remember(backSlots, mode, revision, classes) {
-        if (mode == 2) backSlots.mapNotNull { resolveSlotGlyphs(listOf(it), project, classes, universe, 1).firstOrNull() }
+        if (mode == 2) backSlots.map { resolveSlotGlyphs(listOf(it), project, classes, universe, 16) }
         else emptyList()
     }
     val aheadPreviewGlyphs = remember(aheadSlots, seqSlots, mode, revision, classes) {
         if (mode == 2) {
             val extraSeq = if (seqSlots.size > 2) seqSlots.drop(2) else emptyList()
-            (extraSeq + aheadSlots).mapNotNull { resolveSlotGlyphs(listOf(it), project, classes, universe, 1).firstOrNull() }
+            (extraSeq + aheadSlots).map { resolveSlotGlyphs(listOf(it), project, classes, universe, 16) }
         } else emptyList()
     }
 
-    val activeLeft = leftCandidates.getOrNull(leftMemberIdx.coerceIn(0, (leftCandidates.size - 1).coerceAtLeast(0)))
-    val activeRight = rightCandidates.getOrNull(rightMemberIdx.coerceIn(0, (rightCandidates.size - 1).coerceAtLeast(0)))
+    // Always show both sides on the canvas (in Single mode or when right side is empty, show a reference glyph)
+    val refRightFallback = remember(rightCandidates, leftCandidates, revision) {
+        if (rightCandidates.isEmpty()) pickReferenceGlyph(project, leftCandidates.firstOrNull()) else null
+    }
+    val effectiveRightCandidates = if (rightCandidates.isNotEmpty()) rightCandidates else listOfNotNull(refRightFallback)
+    val rightIsReference = rightCandidates.isEmpty()
     val isVertical = featureTag.equals("vkrn", ignoreCase = true)
 
     val allInputStrings = listOf(leftSlotsText, rightSlotsText, seqText, backText, aheadText)
@@ -580,61 +628,61 @@ fun KerningCanvasDialog(
                     val spanY = (asc - desc).coerceAtLeast(upm * 0.6f)
                     val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 7f))
 
-                    if (isVertical && activeLeft != null) {
-                        val lH = (activeLeft.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat()
-                        val rH = (activeRight?.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat()
-                        val totalH = (if (activeRight != null) lH + rH else lH) + upm * 0.4f
+                    val defaultAdv = font.resolvedDefaultAdvanceWidth().toFloat()
+                    if (isVertical) {
+                        val maxLH = leftCandidates.maxOfOrNull { (it.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat() } ?: upm
+                        val maxRH = effectiveRightCandidates.maxOfOrNull { (it.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat() } ?: upm
+                        val totalH = (maxLH + maxRH) + upm * 0.4f
                         val scale = minOf((h * 0.72f) / totalH.coerceAtLeast(upm), (w * 0.55f) / upm).coerceAtLeast(0.01f)
                         unitsPerPxRef[0] = 1f / scale
                         val cx = w * 0.5f
-                        val topY = (h - (if (activeRight != null) lH + kernValue.toFloat() + rH else lH + kernValue.toFloat()) * scale) * 0.5f
+                        val seamY = (h - (maxLH + kernValue.toFloat() + maxRH) * scale) * 0.5f + maxLH * scale
+                        val shiftedY = seamY + kernValue.toFloat() * scale
 
                         drawLine(baselineColor, Offset(cx, 0f), Offset(cx, h), strokeWidth = 1.6f, pathEffect = dash)
-                        val lBaseY = topY + asc * scale
-                        val lAdvY = topY + lH * scale
-                        val lGeo = pathCache.get(activeLeft.id, revision, activeLeft, project)
-                        val lOffX = cx - activeLeft.advanceWidth.toFloat() * 0.5f * scale
-
-                        // Gap / overlap band
-                        val yEnd = topY + (lH + kernValue.toFloat()) * scale
                         if (abs(kernValue) > 0.1) {
                             val col = if (kernValue < 0) negBand.copy(alpha = 0.22f) else posBand.copy(alpha = 0.18f)
-                            drawRect(col, Offset(0f, minOf(lAdvY, yEnd)), Size(w, abs(yEnd - lAdvY).coerceAtLeast(2f)))
+                            drawRect(col, Offset(0f, minOf(seamY, shiftedY)), Size(w, abs(shiftedY - seamY).coerceAtLeast(2f)))
                         }
-                        drawLine(guideColor, Offset(0f, lAdvY), Offset(w, lAdvY), strokeWidth = 1.6f, pathEffect = dash)
+                        drawLine(guideColor, Offset(0f, seamY), Offset(w, seamY), strokeWidth = 1.6f, pathEffect = dash)
+                        drawLine(accentInk.copy(alpha = 0.6f), Offset(0f, shiftedY), Offset(w, shiftedY), strokeWidth = 2f)
 
-                        val lx = if (activeRight == null) lOffX + deltaX.toFloat() * scale else lOffX
-                        val ly = if (activeRight == null) lBaseY - deltaY.toFloat() * scale else lBaseY
-                        withTransform({
-                            translate(left = lx, top = ly)
-                            scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-                        }) { drawPath(lGeo.path, color = primaryInk) }
-
-                        if (activeRight != null) {
-                            val rGeo = pathCache.get(activeRight.id, revision, activeRight, project)
-                            val rOffX = cx - activeRight.advanceWidth.toFloat() * 0.5f * scale + deltaX.toFloat() * scale
-                            val rBaseY = yEnd + asc * scale - deltaY.toFloat() * scale
-                            drawLine(accentInk.copy(alpha = 0.6f), Offset(0f, yEnd), Offset(w, yEnd), strokeWidth = 2f)
-                            withTransform({
-                                translate(left = rOffX, top = rBaseY)
-                                scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-                            }) { drawPath(rGeo.path, color = accentInk) }
+                        drawOverlaidGlyphs(leftCandidates, project, pathCache, revision, primaryInk, scale, 1.5f) { g ->
+                            val gH = (g.advanceHeight ?: font.upm.toDouble()).coerceAtLeast(100.0).toFloat()
+                            val offX = cx - g.advanceWidth.toFloat() * 0.5f * scale + (if (rightIsReference) deltaX.toFloat() * scale else 0f)
+                            val baseY = seamY - (gH - asc) * scale - (if (rightIsReference) deltaY.toFloat() * scale else 0f)
+                            Offset(offX, baseY)
+                        }
+                        drawOverlaidGlyphs(
+                            effectiveRightCandidates,
+                            project,
+                            pathCache,
+                            revision,
+                            if (rightIsReference) ghostInk.copy(alpha = 1f) else accentInk,
+                            scale,
+                            1.5f,
+                            isGhost = rightIsReference
+                        ) { g ->
+                            val offX = cx - g.advanceWidth.toFloat() * 0.5f * scale + (if (rightIsReference) 0f else deltaX.toFloat() * scale)
+                            val baseY = shiftedY + asc * scale - (if (rightIsReference) 0f else deltaY.toFloat() * scale)
+                            Offset(offX, baseY)
                         }
                         return@Canvas
                     }
 
-                    // Horizontal kerning / shift rendering
-                    val lAdv = (activeLeft?.advanceWidth ?: font.resolvedDefaultAdvanceWidth()).toFloat()
-                    val rAdv = (activeRight?.advanceWidth ?: 0.0).toFloat()
-                    val backAdvSum = backPreviewGlyphs.sumOf { it.advanceWidth }.toFloat()
-                    val aheadAdvSum = aheadPreviewGlyphs.sumOf { it.advanceWidth }.toFloat()
-                    val spanX = (backAdvSum + lAdv + rAdv + aheadAdvSum + upm * 0.6f).coerceAtLeast(upm * 1.4f)
+                    // Horizontal kerning / shift rendering — ALL glyphs on BOTH sides aligned at the seam!
+                    val maxLAdv = leftCandidates.maxOfOrNull { it.advanceWidth.toFloat() } ?: defaultAdv
+                    val maxRAdv = effectiveRightCandidates.maxOfOrNull { it.advanceWidth.toFloat() } ?: defaultAdv
+                    val backAdvSum = backPreviewGlyphs.sumOf { grp -> grp.maxOfOrNull { it.advanceWidth } ?: 0.0 }.toFloat()
+                    val aheadAdvSum = aheadPreviewGlyphs.sumOf { grp -> grp.maxOfOrNull { it.advanceWidth } ?: 0.0 }.toFloat()
+                    val spanX = (backAdvSum + maxLAdv + maxRAdv + aheadAdvSum + upm * 0.6f).coerceAtLeast(upm * 1.4f)
                     val scale = minOf((h * 0.64f) / spanY, (w * 0.84f) / spanX).coerceAtLeast(0.01f)
                     unitsPerPxRef[0] = 1f / scale
 
                     val baselineY = h * 0.54f + ((asc + desc) * 0.5f) * scale
-                    val totalCoreW = (backAdvSum + lAdv + (if (activeRight != null) rAdv + kernValue.toFloat() else kernValue.toFloat()) + aheadAdvSum) * scale
-                    val originX = (w - totalCoreW) * 0.5f + backAdvSum * scale
+                    val totalCoreW = (backAdvSum + maxLAdv + kernValue.toFloat() + maxRAdv + aheadAdvSum) * scale
+                    val seamX = (w - totalCoreW) * 0.5f + (backAdvSum + maxLAdv) * scale
+                    val shiftedRightX = seamX + kernValue.toFloat() * scale
 
                     // Horizontal metric lines
                     listOf(
@@ -648,65 +696,80 @@ fun KerningCanvasDialog(
                         drawLine(col, Offset(0f, sy), Offset(w, sy), strokeWidth = if (eff == null) 2f else 1.3f, pathEffect = eff)
                     }
 
-                    // Faint backtrack glyphs
-                    var bx = originX
-                    for (bg in backPreviewGlyphs.asReversed()) {
-                        bx -= bg.advanceWidth.toFloat() * scale
-                        val bGeo = pathCache.get(bg.id, revision, bg, project)
-                        withTransform({
-                            translate(left = bx, top = baselineY)
-                            scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-                        }) { drawPath(bGeo.path, color = ghostInk) }
+                    // Faint backtrack slot overlays (each aligned rightward toward the left side)
+                    var bRightEdge = seamX - maxLAdv * scale
+                    for (grp in backPreviewGlyphs.asReversed()) {
+                        val gMaxAdv = (grp.maxOfOrNull { it.advanceWidth } ?: 0.0).toFloat()
+                        drawOverlaidGlyphs(grp, project, pathCache, revision, ghostInk.copy(alpha = 1f), scale, 1.1f, isGhost = true) { g ->
+                            Offset(bRightEdge - g.advanceWidth.toFloat() * scale, baselineY)
+                        }
+                        bRightEdge -= gMaxAdv * scale
                     }
 
-                    // Left origin & advance vertical guides
-                    val leftAdvX = originX + lAdv * scale
-                    val shiftedRightX = originX + (lAdv + kernValue.toFloat()) * scale
-                    drawLine(guideColor, Offset(originX, 0f), Offset(originX, h), strokeWidth = 1.4f)
-                    drawLine(guideColor, Offset(leftAdvX, 0f), Offset(leftAdvX, h), strokeWidth = 1.5f, pathEffect = dash)
+                    // Kerning seam guides (left advance edge + shifted right origin)
+                    drawLine(guideColor, Offset(seamX - maxLAdv * scale, 0f), Offset(seamX - maxLAdv * scale, h), strokeWidth = 1.2f)
+                    drawLine(guideColor, Offset(seamX, 0f), Offset(seamX, h), strokeWidth = 1.6f, pathEffect = dash)
+                    drawLine(accentInk.copy(alpha = if (rightIsReference) 0.4f else 0.7f), Offset(shiftedRightX, 0f), Offset(shiftedRightX, h), strokeWidth = 2f)
 
                     // Kern gap / overlap band
                     if (abs(kernValue) > 0.1) {
                         val bandCol = if (kernValue < 0) negBand.copy(alpha = 0.22f) else posBand.copy(alpha = 0.18f)
                         drawRect(
                             color = bandCol,
-                            topLeft = Offset(minOf(leftAdvX, shiftedRightX), baselineY - asc * scale),
-                            size = Size(abs(shiftedRightX - leftAdvX).coerceAtLeast(2f), spanY * scale)
+                            topLeft = Offset(minOf(seamX, shiftedRightX), baselineY - asc * scale),
+                            size = Size(abs(shiftedRightX - seamX).coerceAtLeast(2f), spanY * scale)
                         )
                     }
 
-                    // Active left glyph
-                    if (activeLeft != null) {
-                        val lGeo = pathCache.get(activeLeft.id, revision, activeLeft, project)
-                        val lx = if (activeRight == null) originX + deltaX.toFloat() * scale else originX
-                        val ly = if (activeRight == null) baselineY - deltaY.toFloat() * scale else baselineY
-                        withTransform({
-                            translate(left = lx, top = ly)
-                            scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-                        }) { drawPath(lGeo.path, color = primaryInk) }
+                    // Left side: ALL glyphs aligned with their advance edge at seamX
+                    if (leftCandidates.isNotEmpty()) {
+                        drawOverlaidGlyphs(leftCandidates, project, pathCache, revision, primaryInk, scale, 1.5f) { g ->
+                            val lx = seamX - g.advanceWidth.toFloat() * scale + (if (rightIsReference) deltaX.toFloat() * scale else 0f)
+                            val ly = baselineY - (if (rightIsReference) deltaY.toFloat() * scale else 0f)
+                            Offset(lx, ly)
+                        }
+                    } else {
+                        drawRect(
+                            color = guideColor.copy(alpha = 0.45f),
+                            topLeft = Offset(seamX - defaultAdv * scale, baselineY - cap * scale),
+                            size = Size(defaultAdv * scale, cap * scale),
+                            style = Stroke(width = 2f, pathEffect = dash)
+                        )
                     }
 
-                    // Active right glyph (draggable target)
-                    if (activeRight != null) {
-                        drawLine(accentInk.copy(alpha = 0.65f), Offset(shiftedRightX, 0f), Offset(shiftedRightX, h), strokeWidth = 2f)
-                        val rGeo = pathCache.get(activeRight.id, revision, activeRight, project)
-                        val rx = shiftedRightX + deltaX.toFloat() * scale
-                        val ry = baselineY - deltaY.toFloat() * scale
-                        withTransform({
-                            translate(left = rx, top = ry)
-                            scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-                        }) { drawPath(rGeo.path, color = accentInk) }
+                    // Right side: ALL glyphs aligned with their origin at shiftedRightX (always shown!)
+                    if (effectiveRightCandidates.isNotEmpty()) {
+                        drawOverlaidGlyphs(
+                            effectiveRightCandidates,
+                            project,
+                            pathCache,
+                            revision,
+                            if (rightIsReference) ghostInk.copy(alpha = 1f) else accentInk,
+                            scale,
+                            1.5f,
+                            isGhost = rightIsReference
+                        ) { g ->
+                            val rx = shiftedRightX + (if (rightIsReference) 0f else deltaX.toFloat() * scale)
+                            val ry = baselineY - (if (rightIsReference) 0f else deltaY.toFloat() * scale)
+                            Offset(rx, ry)
+                        }
+                    } else {
+                        drawRect(
+                            color = accentInk.copy(alpha = 0.4f),
+                            topLeft = Offset(shiftedRightX, baselineY - cap * scale),
+                            size = Size(defaultAdv * scale, cap * scale),
+                            style = Stroke(width = 2f, pathEffect = dash)
+                        )
                     }
 
-                    // Faint lookahead / trailing sequence glyphs
-                    var ax = shiftedRightX + (if (activeRight != null) activeRight.advanceWidth.toFloat() * scale else 0f)
-                    for (ag in aheadPreviewGlyphs) {
-                        val aGeo = pathCache.get(ag.id, revision, ag, project)
-                        withTransform({
-                            translate(left = ax, top = baselineY)
-                            scale(scaleX = scale, scaleY = -scale, pivot = Offset.Zero)
-                        }) { drawPath(aGeo.path, color = ghostInk) }
-                        ax += ag.advanceWidth.toFloat() * scale
+                    // Faint lookahead / trailing sequence slot overlays
+                    var aLeftEdge = shiftedRightX + maxRAdv * scale
+                    for (grp in aheadPreviewGlyphs) {
+                        val gMaxAdv = (grp.maxOfOrNull { it.advanceWidth } ?: 0.0).toFloat()
+                        drawOverlaidGlyphs(grp, project, pathCache, revision, ghostInk.copy(alpha = 1f), scale, 1.1f, isGhost = true) { _ ->
+                            Offset(aLeftEdge, baselineY)
+                        }
+                        aLeftEdge += gMaxAdv * scale
                     }
                 }
 
@@ -836,13 +899,13 @@ fun KerningCanvasDialog(
                 }
             }
 
-            // Visual slot selectors
+            // Visual slot selectors — always show both sides and every matching glyph!
             when (mode) {
                 0 -> {
                     SlotSelectorCard(
-                        label = "Glyph / @class",
+                        label = "Glyph / @class (${leftCandidates.size})",
                         tokensText = leftSlotsText,
-                        previewGlyph = activeLeft,
+                        previewGlyphs = leftCandidates,
                         project = project,
                         pathCache = pathCache,
                         revision = revision,
@@ -856,9 +919,9 @@ fun KerningCanvasDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         SlotSelectorCard(
-                            label = "Left",
+                            label = "Left (${leftCandidates.size})",
                             tokensText = leftSlotsText,
-                            previewGlyph = activeLeft,
+                            previewGlyphs = leftCandidates,
                             project = project,
                             pathCache = pathCache,
                             revision = revision,
@@ -867,9 +930,9 @@ fun KerningCanvasDialog(
                             modifier = Modifier.weight(1f)
                         )
                         SlotSelectorCard(
-                            label = "Right",
+                            label = "Right (${rightCandidates.size})",
                             tokensText = rightSlotsText,
-                            previewGlyph = activeRight,
+                            previewGlyphs = rightCandidates,
                             project = project,
                             pathCache = pathCache,
                             revision = revision,
@@ -877,20 +940,6 @@ fun KerningCanvasDialog(
                             onTextChange = { rightSlotsText = it },
                             modifier = Modifier.weight(1f)
                         )
-                    }
-                    if (leftCandidates.size > 1 || rightCandidates.size > 1) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (leftCandidates.size > 1) {
-                                MemberStepper("L", leftMemberIdx, leftCandidates.size) { leftMemberIdx = it }
-                            } else Spacer(Modifier.width(1.dp))
-                            if (rightCandidates.size > 1) {
-                                MemberStepper("R", rightMemberIdx, rightCandidates.size) { rightMemberIdx = it }
-                            }
-                        }
                     }
                 }
                 else -> {
@@ -1218,7 +1267,7 @@ fun KerningCanvasDialog(
 private fun SlotSelectorCard(
     label: String,
     tokensText: String,
-    previewGlyph: GlyphData?,
+    previewGlyphs: List<GlyphData>,
     project: GlyphrProject,
     pathCache: GlyphPathCache,
     revision: Long,
@@ -1244,71 +1293,50 @@ private fun SlotSelectorCard(
                 Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("Pick", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                    .clickable(onClick = onPick)
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
-            ) {
-                if (previewGlyph != null && previewGlyph.shapes.isNotEmpty()) {
-                    GlyphThumbnail(
-                        glyph = previewGlyph,
-                        revision = revision,
-                        pathCache = pathCache,
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        upm = project.settings.font.upm,
-                        ascent = project.settings.font.ascent,
-                        descent = project.settings.font.descent,
-                        project = project,
-                        modifier = Modifier.size(28.dp)
-                    )
-                } else {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    ) {
-                        Text(
-                            formatSlotChipLabel(tokensText.split(Regex("\\s+")).firstOrNull().orEmpty()).take(2),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+            OutlinedTextField(
+                value = tokensText,
+                onValueChange = onTextChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (previewGlyphs.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(previewGlyphs, key = { it.id }) { g ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            if (g.shapes.isNotEmpty()) {
+                                GlyphThumbnail(
+                                    glyph = g,
+                                    revision = revision,
+                                    pathCache = pathCache,
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    upm = project.settings.font.upm,
+                                    ascent = project.settings.font.ascent,
+                                    descent = project.settings.font.descent,
+                                    project = project,
+                                    modifier = Modifier.fillMaxSize().padding(3.dp)
+                                )
+                            } else {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        g.displayChar.ifBlank { formatSlotChipLabel(g.id) }.take(2),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-                OutlinedTextField(
-                    value = tokensText,
-                    onValueChange = onTextChange,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.weight(1f)
-                )
             }
-        }
-    }
-}
-
-@Composable
-private fun MemberStepper(label: String, idx: Int, total: Int, onChange: (Int) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("$label:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        IconButton(
-            onClick = { onChange(if (idx > 0) idx - 1 else total - 1) },
-            modifier = Modifier.size(26.dp)
-        ) {
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Prev member", modifier = Modifier.size(16.dp))
-        }
-        Text("${idx + 1}/$total", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-        IconButton(
-            onClick = { onChange((idx + 1) % total) },
-            modifier = Modifier.size(26.dp)
-        ) {
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next member", modifier = Modifier.size(16.dp))
         }
     }
 }
