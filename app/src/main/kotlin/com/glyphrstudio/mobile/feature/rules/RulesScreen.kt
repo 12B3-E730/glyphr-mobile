@@ -50,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -114,13 +115,13 @@ private sealed interface RuleEditTarget {
     data class GlyphClass(val name: String, val expr: String, val members: List<Int>) : RuleEditTarget
 }
 
-private fun formatEditableSlot(raw: String): String {
+internal fun formatEditableSlot(raw: String): String {
     val trimmed = raw.trim()
     val cp = com.glyphrstudio.mobile.core.model.parseCodePointToken(trimmed)
     return if (cp != null && cp in 0x21..0x7E) String(Character.toChars(cp)) else trimmed
 }
 
-private fun formatEditableSlots(slots: List<String>): String =
+internal fun formatEditableSlots(slots: List<String>): String =
     slots.joinToString(" ") { formatEditableSlot(it) }
 
 private fun formatEditableCodes(codes: List<Int>): String =
@@ -151,6 +152,9 @@ fun RulesScreen(
     var subTab by remember { mutableIntStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<RuleEditTarget?>(null) }
+    var showKernCanvas by remember { mutableStateOf(false) }
+    var activeKernId by remember { mutableStateOf<String?>(null) }
+    var anchorPresetItemId by remember { mutableStateOf<String?>(null) }
 
     val universe = remember(vm.revision) {
         (project.glyphs.values.mapNotNull { it.codePoint }.filter { it > 0 } +
@@ -176,12 +180,48 @@ fun RulesScreen(
     val tipVisible = vm.isTipVisible("rules")
     val onOpenAdd: () -> Unit = {
         if (subTab == 5) subTab = 0
-        editTarget = null
-        showAddDialog = true
+        if (subTab == 3) {
+            activeKernId = null
+            showKernCanvas = true
+        } else {
+            anchorPresetItemId = null
+            editTarget = null
+            showAddDialog = true
+        }
     }
     val onEditTarget: (RuleEditTarget) -> Unit = { target ->
-        editTarget = target
+        if (target is RuleEditTarget.Spacing) {
+            activeKernId = target.id
+            showKernCanvas = true
+        } else {
+            anchorPresetItemId = null
+            editTarget = target
+            showAddDialog = true
+        }
+    }
+    val onAddAnchorForItem: (String) -> Unit = { itemId ->
+        anchorPresetItemId = itemId
+        editTarget = null
+        subTab = 2
         showAddDialog = true
+    }
+    val mergedClassKeys = remember(project.neography.classes, project.neography.classExpressions, compiledPreview) {
+        val out = linkedMapOf<String, List<Int>>()
+        out.putAll(project.neography.classes)
+        project.neography.classExpressions.filterValues { it.isNotBlank() }.keys.forEach { k ->
+            out.putIfAbsent(k, emptyList())
+        }
+        val cpByName = compiledPreview?.glyphs
+            ?.mapNotNull { g -> g.unicode?.takeIf { it > 0 }?.let { g.name to it } }
+            ?.toMap()
+            .orEmpty()
+        compiledPreview?.resolvedClasses?.forEach { (k, names) ->
+            if (names.isNotEmpty() && out[k].isNullOrEmpty()) {
+                val cps = names.mapNotNull { cpByName[it] }.distinct()
+                if (cps.isNotEmpty()) out[k] = cps
+            }
+        }
+        out
     }
 
     if (isLandscape) {
@@ -253,8 +293,11 @@ fun RulesScreen(
                             vm = vm,
                             semantics = semantics,
                             compiledPreview = compiledPreview,
+                            mergedClasses = mergedClassKeys,
+                            universe = universe,
                             onAdd = onOpenAdd,
-                            onEdit = onEditTarget
+                            onEdit = onEditTarget,
+                            onAddAnchorForItem = onAddAnchorForItem
                         )
                     }
                 }
@@ -342,24 +385,63 @@ fun RulesScreen(
                         vm = vm,
                         semantics = semantics,
                         compiledPreview = compiledPreview,
+                        mergedClasses = mergedClassKeys,
+                        universe = universe,
                         onAdd = onOpenAdd,
-                        onEdit = onEditTarget
+                        onEdit = onEditTarget,
+                        onAddAnchorForItem = onAddAnchorForItem
                     )
                 }
             }
         }
     }
 
+    if (showKernCanvas) {
+        val allKernIds = remember(project.kerning) { project.kerning.keys.toList() }
+        val currentKernData = activeKernId?.let { project.kerning[it] }
+        KerningCanvasDialog(
+            initialId = activeKernId,
+            initialData = currentKernData,
+            allKernIds = allKernIds,
+            project = project,
+            classes = mergedClassKeys,
+            universe = universe,
+            pathCache = vm.pathCache,
+            revision = vm.revision,
+            onDismiss = { showKernCanvas = false; activeKernId = null },
+            onSave = { existingId, leftSlots, rightSlots, seqSlots, backSlots, aheadSlots, valNum, dx, dy, dAdv, featTag, closeAfter ->
+                val id = existingId ?: "kern-${java.util.UUID.randomUUID().toString().take(8)}"
+                val kg = KernGroupData(
+                    leftGroup = leftSlots,
+                    rightGroup = rightSlots,
+                    value = valNum,
+                    sequence = seqSlots,
+                    backtrackPattern = backSlots,
+                    lookaheadPattern = aheadSlots,
+                    deltaX = dx,
+                    deltaY = dy,
+                    deltaAdvance = dAdv,
+                    featureTag = featTag
+                )
+                vm.updateProject { it.copy(kerning = it.kerning + (id to kg)) }
+                if (closeAfter) {
+                    showKernCanvas = false
+                    activeKernId = null
+                }
+            },
+            onDelete = { id ->
+                vm.updateProject { it.copy(kerning = it.kerning - id) }
+                showKernCanvas = false
+                activeKernId = null
+            },
+            onNavigateRule = { nextId ->
+                activeKernId = nextId
+            }
+        )
+    }
+
     if (showAddDialog) {
         val editing = editTarget
-        val mergedClassKeys = remember(project.neography.classes, project.neography.classExpressions, compiledPreview) {
-            val out = linkedMapOf<String, List<Int>>()
-            out.putAll(project.neography.classes)
-            project.neography.classExpressions.filterValues { it.isNotBlank() }.keys.forEach { k ->
-                out.putIfAbsent(k, emptyList())
-            }
-            out
-        }
         val activeSheetTab = when (editing) {
             is RuleEditTarget.Sequence -> 0
             is RuleEditTarget.Context -> 1
@@ -371,9 +453,39 @@ fun RulesScreen(
         AddRuleSheet(
             subTab = activeSheetTab,
             editTarget = editing,
+            initialAnchorItemId = anchorPresetItemId,
             classes = mergedClassKeys,
             universe = universe,
-            onDismiss = { showAddDialog = false; editTarget = null },
+            onDismiss = { showAddDialog = false; editTarget = null; anchorPresetItemId = null },
+            onDelete = { target ->
+                showAddDialog = false
+                editTarget = null
+                anchorPresetItemId = null
+                when (target) {
+                    is RuleEditTarget.Sequence -> vm.updateProject {
+                        it.copy(
+                            ligatures = it.ligatures - target.liga.id,
+                            neography = it.neography.copy(ligatureFeatures = it.neography.ligatureFeatures - target.liga.id)
+                        )
+                    }
+                    is RuleEditTarget.Context -> vm.updateProject {
+                        it.copy(
+                            contextualAlternatives = it.contextualAlternatives - target.rule.id,
+                            neography = it.neography.copy(caltOrder = it.neography.caltOrder - target.rule.id)
+                        )
+                    }
+                    is RuleEditTarget.Anchor -> vm.removeAnchor(target.itemId, target.anchor.name)
+                    is RuleEditTarget.Spacing -> vm.updateProject { it.copy(kerning = it.kerning - target.id) }
+                    is RuleEditTarget.GlyphClass -> vm.updateProject {
+                        it.copy(
+                            neography = it.neography.copy(
+                                classes = it.neography.classes - target.name,
+                                classExpressions = it.neography.classExpressions - target.name
+                            )
+                        )
+                    }
+                }
+            },
             onSubmitSequence = { slots, outGlyphs, featureTag, excMatch, excBack, excLook ->
                 val existing = (editing as? RuleEditTarget.Sequence)?.liga
                 showAddDialog = false
@@ -1122,8 +1234,11 @@ private fun LazyListScope.rulesTabItems(
     vm: StudioViewModel,
     semantics: SemanticGlyphColors,
     compiledPreview: CompiledOpenType?,
+    mergedClasses: Map<String, List<Int>>,
+    universe: List<Int>,
     onAdd: () -> Unit,
-    onEdit: (RuleEditTarget) -> Unit
+    onEdit: (RuleEditTarget) -> Unit,
+    onAddAnchorForItem: (String) -> Unit
 ) {
     if (currentTab != 5) {
         item(key = "section_header_$currentTab") {
@@ -1293,7 +1408,7 @@ private fun LazyListScope.rulesTabItems(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(22.dp))
-                            .clickable { vm.navigateTo(AppScreen.Draw(rule.id)) }
+                            .clickable { onEdit(RuleEditTarget.Context(rule)) }
                     ) {
                         Row(
                             modifier = Modifier.padding(12.dp),
@@ -1334,17 +1449,24 @@ private fun LazyListScope.rulesTabItems(
                                 }
                             }
                             Text("→", style = MaterialTheme.typography.titleMedium)
-                            GlyphThumbnail(
-                                glyph = rule,
-                                revision = vm.revision,
-                                pathCache = vm.pathCache,
-                                tint = semantics.onContextualContainer,
-                                upm = project.settings.font.upm,
-                                ascent = project.settings.font.ascent,
-                                descent = project.settings.font.descent,
-                                project = project,
-                                modifier = Modifier.size(30.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { vm.navigateTo(AppScreen.Draw(rule.id)) }
+                                    .padding(2.dp)
+                            ) {
+                                GlyphThumbnail(
+                                    glyph = rule,
+                                    revision = vm.revision,
+                                    pathCache = vm.pathCache,
+                                    tint = semantics.onContextualContainer,
+                                    upm = project.settings.font.upm,
+                                    ascent = project.settings.font.ascent,
+                                    descent = project.settings.font.descent,
+                                    project = project,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
                             IconButton(
                                 onClick = { onEdit(RuleEditTarget.Context(rule)) },
                                 modifier = Modifier.size(30.dp)
@@ -1566,35 +1688,74 @@ private fun LazyListScope.rulesTabItems(
                                         }
                                     }
                                 }
+                                item(key = "${itemId}_add_anc") {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { onAddAnchorForItem(itemId) }
+                                    ) {
+                                        Text(
+                                            "+ Anchor",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        3 -> { // Builder #4: Spacing & Shift (kern, vkrn, dist, GPOS 1/2/7/8)
+        3 -> { // Builder #4: Spacing & Shift (kern, vkrn, dist, GPOS 1/2/7/8) with visual Kern Canvas
             val kerns = project.kerning.entries.toList()
             if (kerns.isEmpty()) {
                 item {
                     EmptyRuleCard(
-                        text = "Pair kerning (GPOS Type 2), 3+ glyph or contextual sequences (GPOS Type 7/8), and Δx / Δy / Δadv shifts (kern / vkrn / dist). Use @classes with &, ^, !, or .suffix.",
+                        text = "Pair kerning (GPOS Type 2), 3+ glyph or contextual sequences (GPOS Type 7/8), and Δx / Δy / Δadv shifts (kern / vkrn / dist). Tap Add to open the interactive Kern Canvas.",
                         onAdd = onAdd
                     )
                 }
             } else {
                 items(kerns, key = { it.key }) { (kId, kg) ->
                     val isSeq = kg.isContextualOrSequence
+                    val interaction = remember { MutableInteractionSource() }
                     Surface(
                         shape = RoundedCornerShape(22.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .animateItem()
+                            .fillMaxWidth()
+                            .pressScale(interaction, 0.98f)
+                            .clip(RoundedCornerShape(22.dp))
+                            .clickable(interactionSource = interaction, indication = null) {
+                                onEdit(RuleEditTarget.Spacing(kId, kg))
+                            }
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                    modifier = Modifier.size(width = 86.dp, height = 50.dp)
+                                ) {
+                                    KernPairPreviewCanvas(
+                                        data = kg,
+                                        project = project,
+                                        classes = mergedClasses,
+                                        universe = universe,
+                                        pathCache = vm.pathCache,
+                                        revision = vm.revision,
+                                        modifier = Modifier.fillMaxSize().padding(4.dp)
+                                    )
+                                }
                                 val title = if (kg.sequence.isNotEmpty()) {
                                     val b = if (kg.backtrackPattern.isNotEmpty()) "${kg.backtrackPattern.joinToString(" ")} › " else ""
                                     val a = if (kg.lookaheadPattern.isNotEmpty()) " › ${kg.lookaheadPattern.joinToString(" ")}" else ""
@@ -1603,7 +1764,7 @@ private fun LazyListScope.rulesTabItems(
                                     "${formatKernGroup(kg.leftGroup)}  +  ${formatKernGroup(kg.rightGroup)}"
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(title, style = MaterialTheme.typography.titleMedium)
+                                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     val shifts = buildList {
                                         add(kg.featureTag)
                                         if (isSeq) add("GPOS ${if (kg.backtrackPattern.isNotEmpty() || kg.lookaheadPattern.isNotEmpty()) 8 else 7}")
@@ -1615,12 +1776,25 @@ private fun LazyListScope.rulesTabItems(
                                     Text(shifts, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("${kg.value.toInt()} u", style = MaterialTheme.typography.labelSmall)
+                                    val displayVal = if (kg.sequence.size == 1 && kg.value == 0.0) kg.deltaAdvance else kg.value
+                                    StudioToneBadge(
+                                        text = "${if (displayVal > 0) "+" else ""}${displayVal.toInt()} u",
+                                        containerColor = when {
+                                            displayVal < 0 -> MaterialTheme.colorScheme.errorContainer
+                                            displayVal > 0 -> MaterialTheme.colorScheme.primaryContainer
+                                            else -> MaterialTheme.colorScheme.secondaryContainer
+                                        },
+                                        contentColor = when {
+                                            displayVal < 0 -> MaterialTheme.colorScheme.onErrorContainer
+                                            displayVal > 0 -> MaterialTheme.colorScheme.onPrimaryContainer
+                                            else -> MaterialTheme.colorScheme.onSecondaryContainer
+                                        }
+                                    )
                                     IconButton(
                                         onClick = { onEdit(RuleEditTarget.Spacing(kId, kg)) },
                                         modifier = Modifier.size(32.dp)
                                     ) {
-                                        Icon(Icons.Default.Edit, contentDescription = "Edit spacing rule", modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Default.Edit, contentDescription = "Open Kern Canvas", modifier = Modifier.size(18.dp))
                                     }
                                     IconButton(
                                         onClick = { vm.updateProject { it.copy(kerning = it.kerning - kId) } },
@@ -1639,7 +1813,11 @@ private fun LazyListScope.rulesTabItems(
                                             .weight(1f)
                                             .clip(RoundedCornerShape(50))
                                             .clickable {
-                                                val updated = kg.copy(value = kg.value + d)
+                                                val updated = if (kg.sequence.size == 1 && kg.value == 0.0) {
+                                                    kg.copy(deltaAdvance = kg.deltaAdvance + d)
+                                                } else {
+                                                    kg.copy(value = kg.value + d)
+                                                }
                                                 vm.updateProject { it.copy(kerning = it.kerning + (kId to updated)) }
                                             }
                                     ) {
@@ -1873,16 +2051,18 @@ private fun EmptyRuleCard(
 private fun AddRuleSheet(
     subTab: Int,
     editTarget: RuleEditTarget?,
+    initialAnchorItemId: String? = null,
     classes: Map<String, List<Int>>,
     universe: List<Int>,
     onDismiss: () -> Unit,
+    onDelete: (RuleEditTarget) -> Unit,
     onSubmitSequence: (List<String>, List<String>, String, String, String, String) -> Unit,
     onSubmitContextual: (String, List<String>, List<String>, String, String, String, Boolean) -> Unit,
     onSubmitAnchor: (String, String, Double, Double) -> Unit,
     onSubmitSpacing: (List<String>, List<String>, List<String>, List<String>, List<String>, Double, Double, Double, Double, String) -> Unit,
     onSubmitClass: (String, String, List<Int>) -> Unit
 ) {
-    var field1 by remember(editTarget, subTab) {
+    var field1 by remember(editTarget, subTab, initialAnchorItemId) {
         mutableStateOf(
             when (editTarget) {
                 is RuleEditTarget.Sequence -> formatEditableSlots(editTarget.liga.effectiveGsubSlots)
@@ -1894,7 +2074,7 @@ private fun AddRuleSheet(
                     else formatEditableSlots(kg.leftGroup + kg.rightGroup)
                 }
                 is RuleEditTarget.GlyphClass -> editTarget.name
-                null -> ""
+                null -> if (subTab == 2 && initialAnchorItemId != null) initialAnchorItemId else ""
             }
         )
     }
@@ -2281,66 +2461,124 @@ private fun AddRuleSheet(
                 }
             }
 
-            Button(
-                enabled = !pipeError,
-                onClick = {
-                    when (subTab) {
-                        0 -> {
-                            val slots = RulePattern.parseSequence(field1)
-                            val outList = field2.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-                            if (((slots.size >= 2 && outList.isEmpty()) || (slots.size == 1 && outList.isNotEmpty())) &&
-                                slots.all { RulePattern.parseSlotExpr(it) != null }
-                            ) {
-                                onSubmitSequence(slots, outList, featureTag, fieldExclude, fieldExcludeBack, fieldExcludeLook)
-                            }
-                        }
-                        1 -> {
-                            val tSlot = RulePattern.parseSequence(field1).firstOrNull()
-                            if (tSlot != null && RulePattern.parseSlotExpr(tSlot) != null) {
-                                onSubmitContextual(
-                                    tSlot,
-                                    RulePattern.parseSequence(field2),
-                                    RulePattern.parseSequence(field3),
-                                    fieldExclude,
-                                    fieldExcludeBack,
-                                    fieldExcludeLook,
-                                    createPosForms
-                                )
-                            }
-                        }
-                        2 -> {
-                            val ancName = field2.trim().ifBlank { "top" }
-                            val ax = field3.trim().toDoubleOrNull() ?: 250.0
-                            val ay = field4.trim().toDoubleOrNull() ?: 720.0
-                            if (field1.isNotBlank()) onSubmitAnchor(field1, ancName, ax, ay)
-                        }
-                        3 -> {
-                            val seqSlots = RulePattern.parseSequence(field1)
-                            val backSlots = RulePattern.parseSequence(fieldExcludeBack)
-                            val aheadSlots = RulePattern.parseSequence(fieldExcludeLook)
-                            val kVal = field2.trim().toDoubleOrNull() ?: 0.0
-                            val dx = field3.trim().toDoubleOrNull() ?: 0.0
-                            val dy = field4.trim().toDoubleOrNull() ?: 0.0
-                            if (seqSlots.size == 2 && backSlots.isEmpty() && aheadSlots.isEmpty()) {
-                                onSubmitSpacing(listOf(seqSlots[0]), listOf(seqSlots[1]), emptyList(), emptyList(), emptyList(), kVal, dx, dy, 0.0, featureTag)
-                            } else if (seqSlots.size == 1) {
-                                onSubmitSpacing(emptyList(), emptyList(), seqSlots, backSlots, aheadSlots, 0.0, dx, dy, kVal, featureTag)
-                            } else if (seqSlots.isNotEmpty()) {
-                                onSubmitSpacing(emptyList(), emptyList(), seqSlots, backSlots, aheadSlots, kVal, dx, dy, 0.0, featureTag)
-                            }
-                        }
-                        else -> {
-                            val clean = field1.trim().removePrefix("@").replace(Regex("[^A-Za-z0-9_]"), "")
-                            if (clean.isNotEmpty() && field2.isNotBlank() && !RulePattern.containsPipeOperator(field2)) {
-                                onSubmitClass(clean, field2, RulePattern.expandMembers(field2, classes, universe))
-                            }
-                        }
+            val validationError: String? = when {
+                pipeError -> "Operator '|' was removed. Use '&', '^', or '!'."
+                subTab == 0 -> {
+                    val slots = RulePattern.parseSequence(field1)
+                    val outList = field2.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    when {
+                        slots.isEmpty() -> "Enter at least one glyph or @class."
+                        slots.any { RulePattern.parseSlotExpr(it) == null } -> "Invalid syntax in input sequence."
+                        outList.isEmpty() && slots.size < 2 -> "Use 2+ glyphs for a ligature, or enter a 1→many output."
+                        outList.isNotEmpty() && slots.size > 1 -> "1→many output requires a single input slot."
+                        else -> null
                     }
-                },
-                shape = RoundedCornerShape(50),
-                modifier = Modifier.fillMaxWidth().height(50.dp)
+                }
+                subTab == 1 -> {
+                    val tSlot = RulePattern.parseSequence(field1).firstOrNull()
+                    when {
+                        tSlot == null -> "Enter a target glyph or @class."
+                        RulePattern.parseSlotExpr(tSlot) == null -> "Invalid syntax in target slot."
+                        else -> null
+                    }
+                }
+                subTab == 2 -> if (field1.isBlank()) "Enter a glyph, U+codepoint, or component name." else null
+                subTab == 4 -> {
+                    val clean = field1.trim().removePrefix("@").replace(Regex("[^A-Za-z0-9_]"), "")
+                    when {
+                        clean.isEmpty() -> "Enter a valid class name (letters, digits, _)."
+                        field2.isBlank() -> "Enter class members or expression."
+                        else -> null
+                    }
+                }
+                else -> null
+            }
+
+            if (validationError != null && (field1.isNotEmpty() || field2.isNotEmpty())) {
+                Text(
+                    validationError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(if (editTarget != null) "Save changes" else "Save")
+                if (editTarget != null) {
+                    OutlinedButton(
+                        onClick = { onDelete(editTarget) },
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.height(50.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete", modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text("Delete")
+                    }
+                }
+                Button(
+                    enabled = validationError == null,
+                    onClick = {
+                        when (subTab) {
+                            0 -> {
+                                val slots = RulePattern.parseSequence(field1)
+                                val outList = field2.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                                if (((slots.size >= 2 && outList.isEmpty()) || (slots.size == 1 && outList.isNotEmpty())) &&
+                                    slots.all { RulePattern.parseSlotExpr(it) != null }
+                                ) {
+                                    onSubmitSequence(slots, outList, featureTag, fieldExclude, fieldExcludeBack, fieldExcludeLook)
+                                }
+                            }
+                            1 -> {
+                                val tSlot = RulePattern.parseSequence(field1).firstOrNull()
+                                if (tSlot != null && RulePattern.parseSlotExpr(tSlot) != null) {
+                                    onSubmitContextual(
+                                        tSlot,
+                                        RulePattern.parseSequence(field2),
+                                        RulePattern.parseSequence(field3),
+                                        fieldExclude,
+                                        fieldExcludeBack,
+                                        fieldExcludeLook,
+                                        createPosForms
+                                    )
+                                }
+                            }
+                            2 -> {
+                                val ancName = field2.trim().ifBlank { "top" }
+                                val ax = field3.trim().toDoubleOrNull() ?: 250.0
+                                val ay = field4.trim().toDoubleOrNull() ?: 720.0
+                                if (field1.isNotBlank()) onSubmitAnchor(field1, ancName, ax, ay)
+                            }
+                            3 -> {
+                                val seqSlots = RulePattern.parseSequence(field1)
+                                val backSlots = RulePattern.parseSequence(fieldExcludeBack)
+                                val aheadSlots = RulePattern.parseSequence(fieldExcludeLook)
+                                val kVal = field2.trim().toDoubleOrNull() ?: 0.0
+                                val dx = field3.trim().toDoubleOrNull() ?: 0.0
+                                val dy = field4.trim().toDoubleOrNull() ?: 0.0
+                                if (seqSlots.size == 2 && backSlots.isEmpty() && aheadSlots.isEmpty()) {
+                                    onSubmitSpacing(listOf(seqSlots[0]), listOf(seqSlots[1]), emptyList(), emptyList(), emptyList(), kVal, dx, dy, 0.0, featureTag)
+                                } else if (seqSlots.size == 1) {
+                                    onSubmitSpacing(emptyList(), emptyList(), seqSlots, backSlots, aheadSlots, 0.0, dx, dy, kVal, featureTag)
+                                } else if (seqSlots.isNotEmpty()) {
+                                    onSubmitSpacing(emptyList(), emptyList(), seqSlots, backSlots, aheadSlots, kVal, dx, dy, 0.0, featureTag)
+                                }
+                            }
+                            else -> {
+                                val clean = field1.trim().removePrefix("@").replace(Regex("[^A-Za-z0-9_]"), "")
+                                if (clean.isNotEmpty() && field2.isNotBlank() && !RulePattern.containsPipeOperator(field2)) {
+                                    onSubmitClass(clean, field2, RulePattern.expandMembers(field2, classes, universe))
+                                }
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.weight(1f).height(50.dp)
+                ) {
+                    Text(if (editTarget != null) "Save changes" else "Save")
+                }
             }
         }
     }
