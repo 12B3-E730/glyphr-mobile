@@ -1309,4 +1309,45 @@ object StudioIcons {
             moveTo(9.5f, 15f); lineTo(12f, 17.5f); lineTo(14.5f, 15f)
         }
     }
+
+    /** Smooth arch with perpendicular curvature comb ticks. */
+    val CurvatureComb: ImageVector by lazy {
+        strokeIcon("CurvatureComb", 1.95f) {
+            moveTo(3.5f, 18.5f)
+            curveTo(5.5f, 10.5f, 18.5f, 10.5f, 20.5f, 18.5f)
+            moveTo(4.8f, 14.4f); lineTo(3.2f, 11.4f)
+            moveTo(8.2f, 11.6f); lineTo(6.8f, 7.6f)
+            moveTo(12f, 10.6f); verticalLineTo(5.8f)
+            moveTo(15.8f, 11.6f); lineTo(17.2f, 7.6f)
+            moveTo(19.2f, 14.4f); lineTo(20.8f, 11.4f)
+            moveTo(3.2f, 11.4f); curveTo(6f, 5.2f, 18f, 5.2f, 20.8f, 11.4f)
+        }
+    }
+
+    /** Rounded checkbox badge for Glyphs multi-select batch mode. */
+    val MultiSelect: ImageVector by lazy {
+        strokeIcon("MultiSelect", 2.0f) {
+            moveTo(4f, 4f); horizontalLineTo(15.5f); verticalLineTo(15.5f); horizontalLineTo(4f); close()
+            moveTo(6.8f, 9.8f); lineTo(9.0f, 12.1f); lineTo(13.0f, 7.6f)
+            moveTo(8.5f, 20f); horizontalLineTo(20f); verticalLineTo(8.5f)
+        }
+    }
+
+    /** Diagonal S-curve with square endpoints for SVG path import/export. */
+    val SvgCurve: ImageVector by lazy {
+        buildIcon("SvgCurve") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.05f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(6.2f, 17.8f)
+                curveTo(6.2f, 11f, 17.8f, 13f, 17.8f, 6.2f)
+                moveTo(3.8f, 17.8f); horizontalLineTo(8.2f); verticalLineTo(20.8f); horizontalLineTo(3.8f); close()
+                moveTo(15.8f, 3.2f); horizontalLineTo(20.2f); verticalLineTo(6.2f); horizontalLineTo(15.8f); close()
+            }
+        }
+    }
 }

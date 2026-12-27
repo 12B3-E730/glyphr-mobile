@@ -3,6 +3,8 @@ package com.glyphrstudio.mobile.feature.glyphs
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -10,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,14 +34,18 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -61,6 +69,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -68,6 +77,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.glyphrstudio.mobile.AppScreen
 import com.glyphrstudio.mobile.StudioViewModel
+import com.glyphrstudio.mobile.core.batch.BatchGlyphOps
+import com.glyphrstudio.mobile.core.batch.BatchMetricsMode
+import com.glyphrstudio.mobile.core.metrics.MetricsOps
 import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
 import com.glyphrstudio.mobile.core.model.JoiningType
@@ -83,6 +95,9 @@ import com.glyphrstudio.mobile.ui.designsystem.StudioSegmentedGroup
 import com.glyphrstudio.mobile.ui.designsystem.StudioToneBadge
 import com.glyphrstudio.mobile.ui.designsystem.UnicodeBlockPickerSheet
 import com.glyphrstudio.mobile.ui.rendering.GlyphPathCache
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private val TileShape = RoundedCornerShape(16.dp)
@@ -291,6 +306,11 @@ fun GlyphsScreen(
     var showBlockPicker by remember { mutableStateOf(false) }
     var showNewComponentDialog by remember { mutableStateOf(false) }
     var inspectedItemId by remember(vm.currentProjectId) { mutableStateOf<String?>(null) }
+    var multiSelectMode by remember(vm.currentProjectId) { mutableStateOf(false) }
+    var selectedIds by remember(vm.currentProjectId) { mutableStateOf<Set<String>>(emptySet()) }
+    var activeBatchDialog by remember(vm.currentProjectId) { mutableStateOf<String?>(null) }
+    var isRunningBatch by remember(vm.currentProjectId) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     val posTargets = remember(project.positionalAlternatives) {
         project.positionalAlternatives.values.mapNotNull { it.positional?.target }.toSet()
@@ -313,10 +333,105 @@ fun GlyphsScreen(
         }
     }
 
-    val onLongPressGlyph = remember(haptic) {
+    val onToggleMultiSelect = remember(multiSelectMode) {
+        {
+            if (multiSelectMode) {
+                multiSelectMode = false
+                selectedIds = emptySet()
+            } else {
+                multiSelectMode = true
+            }
+        }
+    }
+
+    val onTileClick = remember(vm, multiSelectMode) {
+        { id: String ->
+            if (multiSelectMode) {
+                selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+            } else {
+                onOpenGlyph(id)
+            }
+        }
+    }
+
+    val onLongPressGlyph = remember(haptic, isLandscape) {
         { id: String ->
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            inspectedItemId = id
+            if (isLandscape) {
+                inspectedItemId = id
+            }
+            multiSelectMode = true
+            selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+        }
+    }
+
+    val onSelectDrawnInSection: () -> Unit = {
+        val sectionDrawn = if (activeRange != null) {
+            project.glyphs.values
+                .filter { g -> g.shapes.isNotEmpty() && g.codePoint?.let(activeRange::contains) == true }
+                .map { it.id }
+                .toSet()
+        } else {
+            when (sectionLabels.getOrNull(safeSection)) {
+                "Other" -> unmappedGlyphs.filter { it.shapes.isNotEmpty() }.map { it.id }.toSet()
+                "Components" -> project.components.values.filter { it.shapes.isNotEmpty() }.map { it.id }.toSet()
+                "Positional" -> project.positionalAlternatives.values.filter { it.shapes.isNotEmpty() }.map { it.id }.toSet()
+                "Contextual" -> project.contextualAlternatives.values.filter { it.shapes.isNotEmpty() }.map { it.id }.toSet()
+                else -> project.ligatures.values.filter { it.shapes.isNotEmpty() }.map { it.id }.toSet()
+            }
+        }
+        selectedIds = if (sectionDrawn.isNotEmpty()) {
+            sectionDrawn
+        } else {
+            project.glyphs.values.filter { it.shapes.isNotEmpty() }.map { it.id }.toSet()
+        }
+    }
+
+    fun runBatchMutation(
+        targetIds: Set<String>,
+        cascadeMetrics: Boolean = false,
+        step: (GlyphrProject, String) -> Pair<GlyphrProject, Set<String>>
+    ) {
+        if (isRunningBatch || targetIds.isEmpty()) return
+        val snapshot = vm.currentProject ?: return
+        val snapshotProjectId = vm.currentProjectId
+        isRunningBatch = true
+        scope.launch {
+            try {
+                val (nextProj, changedIds) = withContext(Dispatchers.Default) {
+                    var cur = snapshot
+                    val changed = linkedSetOf<String>()
+                    for (id in targetIds) {
+                        val (updatedProj, ids) = step(cur, id)
+                        cur = updatedProj
+                        changed.addAll(ids)
+                    }
+                    if (cascadeMetrics && changed.isNotEmpty()) {
+                        val cascaded = linkedSetOf<String>()
+                        for (srcId in changed.toList()) {
+                            val (cascProj, deps) = MetricsOps.cascadeSidebearingLinks(cur, srcId)
+                            cur = cascProj
+                            cascaded.addAll(deps)
+                        }
+                        changed.addAll(cascaded)
+                    }
+                    cur to changed
+                }
+                if (vm.currentProjectId == snapshotProjectId) {
+                    if (changedIds.isNotEmpty()) {
+                        vm.updateProject { nextProj }
+                        vm.invalidateItems(changedIds)
+                        vm.pathCache.invalidateAll(changedIds)
+                    }
+                    vm.statusBanner = if (changedIds.isNotEmpty()) {
+                        "Updated ${changedIds.size} glyph(s)"
+                    } else {
+                        "No glyphs changed"
+                    }
+                }
+            } finally {
+                isRunningBatch = false
+            }
         }
     }
 
@@ -477,7 +592,7 @@ fun GlyphsScreen(
     val gridPadding = if (isLandscape) {
         PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 16.dp)
     } else {
-        PaddingValues(bottom = 128.dp)
+        PaddingValues(bottom = if (multiSelectMode) 204.dp else 128.dp)
     }
 
     val glyphGridContent: @Composable (Modifier) -> Unit = { gridModifier ->
@@ -533,6 +648,8 @@ fun GlyphsScreen(
                         glyph = glyph,
                         isDrawn = isDrawn,
                         isInspected = showInspectorPane && id == resolvedInspectedId,
+                        selectionMode = multiSelectMode,
+                        isSelected = id in selectedIds,
                         badge = badge,
                         badgeBg = badgeBg,
                         badgeFg = badgeFg,
@@ -546,7 +663,7 @@ fun GlyphsScreen(
                         upm = font.upm,
                         ascent = font.ascent,
                         descent = font.descent,
-                        onClickId = onOpenGlyph,
+                        onClickId = onTileClick,
                         onLongClickId = onLongPressGlyph
                     )
                 }
@@ -564,6 +681,8 @@ fun GlyphsScreen(
                         glyph = slot.glyph,
                         isDrawn = isDrawn,
                         isInspected = showInspectorPane && slot.id == resolvedInspectedId,
+                        selectionMode = multiSelectMode,
+                        isSelected = slot.id in selectedIds,
                         badge = slot.badge,
                         badgeBg = slot.badgeBg,
                         badgeFg = slot.badgeFg,
@@ -577,7 +696,7 @@ fun GlyphsScreen(
                         upm = font.upm,
                         ascent = font.ascent,
                         descent = font.descent,
-                        onClickId = onOpenGlyph,
+                        onClickId = onTileClick,
                         onLongClickId = onLongPressGlyph
                     )
                 }
@@ -601,6 +720,8 @@ fun GlyphsScreen(
                 onSelectSection = { selectedSection = it },
                 filterIdx = filterIdx,
                 onSelectFilter = { filterIdx = it },
+                multiSelectMode = multiSelectMode,
+                onToggleMultiSelect = onToggleMultiSelect,
                 onAddBlock = { showBlockPicker = true },
                 onAddComponent = { showNewComponentDialog = true },
                 modifier = Modifier
@@ -613,11 +734,34 @@ fun GlyphsScreen(
                     .width(1.dp)
                     .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
             )
-            glyphGridContent(
-                Modifier
+            Column(
+                modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-            )
+            ) {
+                glyphGridContent(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+                AnimatedVisibility(
+                    visible = multiSelectMode,
+                    enter = expandVertically() + slideInVertically { it / 2 },
+                    exit = shrinkVertically() + slideOutVertically { it / 2 }
+                ) {
+                    BatchActionBar(
+                        selectedCount = selectedIds.size,
+                        isBusy = isRunningBatch,
+                        onSelectDrawn = onSelectDrawnInSection,
+                        onClear = { selectedIds = emptySet() },
+                        onDone = onToggleMultiSelect,
+                        onAction = { activeBatchDialog = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
             if (showInspectorPane) {
                 Box(
                     modifier = Modifier
@@ -638,71 +782,209 @@ fun GlyphsScreen(
             }
         }
     } else {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            AnimatedVisibility(
-                visible = filtersVisible,
-                enter = expandVertically(),
-                exit = shrinkVertically()
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(contentPadding)
+                    .padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = search,
-                        onValueChange = { search = it },
-                        placeholder = { Text("Search U+E000, A, name…") },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                        trailingIcon = if (search.isNotEmpty()) {
-                            {
-                                IconButton(onClick = { search = "" }) {
-                                    Icon(Icons.Default.Close, contentDescription = "Clear")
+                AnimatedVisibility(
+                    visible = filtersVisible,
+                    enter = expandVertically(),
+                    exit = shrinkVertically()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = search,
+                                onValueChange = { search = it },
+                                placeholder = { Text("Search U+E000, A, name…") },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                                trailingIcon = if (search.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { search = "" }) {
+                                            Icon(Icons.Default.Close, contentDescription = "Clear")
+                                        }
+                                    }
+                                } else null,
+                                singleLine = true,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = if (multiSelectMode) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onToggleMultiSelect)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = StudioIcons.MultiSelect,
+                                        contentDescription = if (multiSelectMode) "Exit multi-select" else "Select",
+                                        tint = if (multiSelectMode) MaterialTheme.colorScheme.onPrimary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp)
+                                    )
                                 }
                             }
-                        } else null,
-                        singleLine = true,
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                        }
 
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        itemsIndexed(sectionLabels) { idx, label ->
-                            PillActionChip(
-                                label = label,
-                                selected = safeSection == idx,
-                                onClick = { selectedSection = idx }
-                            )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            itemsIndexed(sectionLabels) { idx, label ->
+                                PillActionChip(
+                                    label = label,
+                                    selected = safeSection == idx,
+                                    onClick = { selectedSection = idx }
+                                )
+                            }
+                            item {
+                                PillActionChip(
+                                    label = "+ Block",
+                                    selected = false,
+                                    onClick = { showBlockPicker = true }
+                                )
+                            }
+                            item {
+                                PillActionChip(
+                                    label = "+ Comp",
+                                    selected = false,
+                                    onClick = { showNewComponentDialog = true }
+                                )
+                            }
                         }
-                        item {
-                            PillActionChip(
-                                label = "+ Block",
-                                selected = false,
-                                onClick = { showBlockPicker = true }
-                            )
-                        }
-                        item {
-                            PillActionChip(
-                                label = "+ Comp",
-                                selected = false,
-                                onClick = { showNewComponentDialog = true }
-                            )
-                        }
+
+                        StudioSegmentedGroup(
+                            options = FilterOptions,
+                            selectedIndex = filterIdx,
+                            onSelect = { filterIdx = it },
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
-
-                    StudioSegmentedGroup(
-                        options = FilterOptions,
-                        selectedIndex = filterIdx,
-                        onSelect = { filterIdx = it },
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
+
+                glyphGridContent(Modifier.fillMaxSize())
             }
 
-            glyphGridContent(Modifier.fillMaxSize())
+            AnimatedVisibility(
+                visible = multiSelectMode,
+                enter = slideInVertically { it },
+                exit = slideOutVertically { it },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(contentPadding)
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 88.dp)
+            ) {
+                BatchActionBar(
+                    selectedCount = selectedIds.size,
+                    isBusy = isRunningBatch,
+                    onSelectDrawn = onSelectDrawnInSection,
+                    onClear = { selectedIds = emptySet() },
+                    onDone = onToggleMultiSelect,
+                    onAction = { activeBatchDialog = it },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
+    }
+
+    when (activeBatchDialog) {
+        "transform" -> BatchTransformDialog(
+            count = selectedIds.size,
+            onDismiss = { activeBatchDialog = null },
+            onApply = { scaleX, scaleY, keepStroke, slantDeg, shiftX, shiftY ->
+                val ids = selectedIds
+                activeBatchDialog = null
+                runBatchMutation(ids) { cur, id ->
+                    val g = cur.getItem(id) ?: return@runBatchMutation cur to emptySet()
+                    val updated = BatchGlyphOps.transformGlyph(
+                        glyph = g,
+                        project = cur,
+                        scaleX = scaleX,
+                        scaleY = scaleY,
+                        keepStrokeWidth = keepStroke,
+                        slantDeg = slantDeg,
+                        shiftX = shiftX,
+                        shiftY = shiftY
+                    )
+                    if (updated != g) cur.withUpdatedItem(updated) to setOf(id)
+                    else cur to emptySet()
+                }
+            }
+        )
+        "outline" -> BatchOutlineDialog(
+            count = selectedIds.size,
+            onDismiss = { activeBatchDialog = null },
+            onApply = { removeOverlap, addExtrema, fixWinding, roundInteger ->
+                val ids = selectedIds
+                activeBatchDialog = null
+                runBatchMutation(ids) { cur, id ->
+                    val g = cur.getItem(id) ?: return@runBatchMutation cur to emptySet()
+                    val updated = BatchGlyphOps.outlineCleanupGlyph(
+                        glyph = g,
+                        project = cur,
+                        removeOverlap = removeOverlap,
+                        addExtrema = addExtrema,
+                        fixWinding = fixWinding,
+                        roundInteger = roundInteger
+                    )
+                    if (updated != g) cur.withUpdatedItem(updated) to setOf(id)
+                    else cur to emptySet()
+                }
+            }
+        )
+        "metrics" -> BatchMetricsDialog(
+            count = selectedIds.size,
+            onDismiss = { activeBatchDialog = null },
+            onApply = { mode, value ->
+                val ids = selectedIds
+                activeBatchDialog = null
+                runBatchMutation(ids, cascadeMetrics = true) { cur, id ->
+                    val g = cur.getItem(id) ?: return@runBatchMutation cur to emptySet()
+                    val updated = BatchGlyphOps.metricsGlyph(
+                        glyph = g,
+                        project = cur,
+                        mode = mode,
+                        value = value
+                    )
+                    if (updated != g) cur.withUpdatedItem(updated) to setOf(id)
+                    else cur to emptySet()
+                }
+            }
+        )
+        "composite" -> BatchCompositeDialog(
+            project = project,
+            selectedIds = selectedIds,
+            pathCache = pathCache,
+            revision = revision,
+            onDismiss = { activeBatchDialog = null },
+            onGenerate = { targets, preferredAnchor ->
+                activeBatchDialog = null
+                val targetSet = targets.map { it.first }.toSet()
+                val targetMap = targets.associateBy { it.first }
+                runBatchMutation(targetSet) { cur, tid ->
+                    val (_, baseId, markId) = targetMap[tid] ?: return@runBatchMutation cur to emptySet()
+                    val generated = BatchGlyphOps.generateCompositeGlyph(
+                        targetId = tid,
+                        baseId = baseId,
+                        markId = markId,
+                        project = cur,
+                        preferredAnchor = preferredAnchor
+                    )
+                    if (generated != null) cur.withUpdatedItem(generated) to setOf(tid)
+                    else cur to emptySet()
+                }
+            }
+        )
     }
 
     if (showBlockPicker) {
@@ -756,6 +1038,8 @@ private fun LandscapeFilterSidebar(
     onSelectSection: (Int) -> Unit,
     filterIdx: Int,
     onSelectFilter: (Int) -> Unit,
+    multiSelectMode: Boolean,
+    onToggleMultiSelect: () -> Unit,
     onAddBlock: () -> Unit,
     onAddComponent: () -> Unit,
     modifier: Modifier = Modifier
@@ -767,6 +1051,39 @@ private fun LandscapeFilterSidebar(
             .padding(horizontal = 10.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Glyphs",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(start = 2.dp)
+            )
+            Surface(
+                shape = CircleShape,
+                color = if (multiSelectMode) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleMultiSelect)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = StudioIcons.MultiSelect,
+                        contentDescription = if (multiSelectMode) "Exit multi-select" else "Select",
+                        tint = if (multiSelectMode) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+        }
+
         OutlinedTextField(
             value = search,
             onValueChange = onSearchChange,
@@ -1006,7 +1323,7 @@ private fun GlyphQuickInspectorPane(
 
         if (itemId == null) {
             Text(
-                text = "Long-press a glyph tile to preview it here.",
+                text = "Long-press a tile to select & preview it here.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1110,9 +1427,157 @@ private fun GlyphQuickInspectorPane(
         }
 
         Text(
-            text = "Long-press any tile to inspect.",
+            text = "Long-press any tile to select & inspect.",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+        )
+    }
+}
+
+@Composable
+private fun BatchActionBar(
+    selectedCount: Int,
+    isBusy: Boolean,
+    onSelectDrawn: () -> Unit,
+    onClear: () -> Unit,
+    onDone: () -> Unit,
+    onAction: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val hasSelection = selectedCount > 0 && !isBusy
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 6.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "$selectedCount selected",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    TextButton(
+                        enabled = !isBusy,
+                        onClick = onSelectDrawn,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("Drawn", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        enabled = selectedCount > 0 && !isBusy,
+                        onClick = onClear,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("Clear", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        enabled = !isBusy,
+                        onClick = onDone,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("Done", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BatchBarPill(
+                    label = "Transform",
+                    icon = StudioIcons.Resize,
+                    enabled = hasSelection,
+                    onClick = { onAction("transform") }
+                )
+                BatchBarPill(
+                    label = "Outline",
+                    icon = StudioIcons.Cleanup,
+                    enabled = hasSelection,
+                    onClick = { onAction("outline") }
+                )
+                BatchBarPill(
+                    label = "Metrics",
+                    icon = StudioIcons.AutoSpace,
+                    enabled = hasSelection,
+                    onClick = { onAction("metrics") }
+                )
+                BatchBarPill(
+                    label = "Composite",
+                    icon = StudioIcons.Component,
+                    enabled = !isBusy,
+                    onClick = { onAction("composite") }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchBarPill(
+    label: String,
+    icon: ImageVector,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(50),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+        ),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        modifier = Modifier.height(40.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
         )
     }
 }
@@ -1154,6 +1619,8 @@ private fun GlyphTile(
     glyph: GlyphData?,
     isDrawn: Boolean,
     isInspected: Boolean,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
     badge: String?,
     badgeBg: Color,
     badgeFg: Color,
@@ -1170,9 +1637,11 @@ private fun GlyphTile(
     onClickId: (String) -> Unit,
     onLongClickId: (String) -> Unit
 ) {
-    val borderMod = if (isInspected) {
-        Modifier.border(1.5.dp, accentColor, TileShape)
-    } else Modifier
+    val borderMod = when {
+        selectionMode && isSelected -> Modifier.border(2.dp, accentColor, TileShape)
+        isInspected -> Modifier.border(1.5.dp, accentColor, TileShape)
+        else -> Modifier
+    }
     Box(
         modifier = Modifier
             .aspectRatio(0.92f)
@@ -1185,6 +1654,33 @@ private fun GlyphTile(
             )
             .padding(5.dp)
     ) {
+        if (selectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) accentColor
+                        else MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.78f)
+                    )
+                    .border(
+                        width = if (isSelected) 0.dp else 1.5.dp,
+                        color = if (isSelected) Color.Transparent else mutedColor.copy(alpha = 0.5f),
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Selected",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
+        }
         if (badge != null) {
             StudioToneBadge(
                 text = badge,

@@ -66,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -81,10 +82,12 @@ import com.glyphrstudio.mobile.core.model.GlyphData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
 import com.glyphrstudio.mobile.core.model.KernGroupData
 import com.glyphrstudio.mobile.core.model.WritingDirection
+import com.glyphrstudio.mobile.core.geometry.ShapeResolver
 import com.glyphrstudio.mobile.core.shaper.ScriptShaper
 import com.glyphrstudio.mobile.core.shaper.ShapedGlyph
 import com.glyphrstudio.mobile.core.shaper.ShapingTrace
 import com.glyphrstudio.mobile.core.shaper.TraceStep
+import com.glyphrstudio.mobile.core.variable.instantiateStaticProject
 import com.glyphrstudio.mobile.feature.rules.KerningCanvasDialog
 import com.glyphrstudio.mobile.feature.tutorial.TutorialHelpButton
 import com.glyphrstudio.mobile.feature.tutorial.TutorialTipBanner
@@ -98,7 +101,10 @@ import com.glyphrstudio.mobile.ui.designsystem.StudioToneBadge
 import com.glyphrstudio.mobile.ui.designsystem.pressScale
 import com.glyphrstudio.mobile.ui.rendering.GlyphPathCache
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val MAX_INLINE_LANDSCAPE_KEYS = 96
 
@@ -155,15 +161,48 @@ fun TypeLabScreen(
     }
 
     val dir = project.neography.writingDirection
+    val hasVariableAxes = project.axes.isNotEmpty() && project.masters.size >= 2
+    var showAxisSliders by remember { mutableStateOf(true) }
+    var axisCoords by remember(vm.currentProjectId, project.axes) {
+        mutableStateOf(project.axes.associate { it.tag to it.default })
+    }
+    val roundedAxisLocation = remember(axisCoords, project.axes) {
+        project.axes.associate { ax ->
+            val raw = (axisCoords[ax.tag] ?: ax.default).coerceIn(ax.min, ax.max)
+            ax.tag to raw.roundToInt().toDouble()
+        }
+    }
+    val previewProject = remember(vm.revision, roundedAxisLocation, hasVariableAxes) {
+        if (hasVariableAxes) {
+            instantiateStaticProject(project, roundedAxisLocation, "Preview")
+        } else {
+            project
+        }
+    }
+    val interpolatedPaths = remember(previewProject, hasVariableAxes) {
+        if (!hasVariableAxes) emptyMap()
+        else buildMap {
+            (previewProject.glyphs + previewProject.ligatures + previewProject.positionalAlternatives + previewProject.contextualAlternatives)
+                .forEach { (id, g) ->
+                    val resolved = ShapeResolver.resolvePaths(g, previewProject)
+                    if (resolved.isNotEmpty()) {
+                        val p = Path()
+                        resolved.forEach { p.addPath(GlyphPathCache.buildSinglePath(it)) }
+                        put(id, p)
+                    }
+                }
+        }
+    }
     val (shapedLines, traces) = remember(
         vm.revision,
         text,
         enabledFeatures,
-        dir
+        dir,
+        previewProject
     ) {
         ScriptShaper.shapeText(
             text = text,
-            project = project,
+            project = previewProject,
             enableCalt = true,
             enablePos = true,
             enableLiga = true,
@@ -362,11 +401,14 @@ fun TypeLabScreen(
                                                 curY = font.ascent * scale
                                             }
                                             sg.glyph?.let { g ->
-                                                val cached = vm.pathCache.get(g.id, vm.revision, g, project)
-                                                withTransform({
-                                                    translate(colX + (sg.xOffset * scale).toFloat(), curY - (sg.yOffset * scale).toFloat())
-                                                    scale(scale, -scale, Offset.Zero)
-                                                }) { drawPath(cached.path, color = ink) }
+                                                val glyphPath = if (hasVariableAxes) interpolatedPaths[g.id]
+                                                else vm.pathCache.get(g.id, vm.revision, g, previewProject).path
+                                                if (glyphPath != null) {
+                                                    withTransform({
+                                                        translate(colX + (sg.xOffset * scale).toFloat(), curY - (sg.yOffset * scale).toFloat())
+                                                        scale(scale, -scale, Offset.Zero)
+                                                    }) { drawPath(glyphPath, color = ink) }
+                                                }
                                             }
                                             curY += vAdv
                                         }
@@ -396,11 +438,14 @@ fun TypeLabScreen(
                                                 for (sg in row) {
                                                     val adv = (sg.xAdvance + sg.kernAfter).toFloat() * scale
                                                     sg.glyph?.let { g ->
-                                                        val cached = vm.pathCache.get(g.id, vm.revision, g, project)
-                                                        withTransform({
-                                                            translate(curX + (sg.xOffset * scale).toFloat(), baselineY - (sg.yOffset * scale).toFloat())
-                                                            scale(scale, -scale, Offset.Zero)
-                                                        }) { drawPath(cached.path, color = ink) }
+                                                        val glyphPath = if (hasVariableAxes) interpolatedPaths[g.id]
+                                                        else vm.pathCache.get(g.id, vm.revision, g, previewProject).path
+                                                        if (glyphPath != null) {
+                                                            withTransform({
+                                                                translate(curX + (sg.xOffset * scale).toFloat(), baselineY - (sg.yOffset * scale).toFloat())
+                                                                scale(scale, -scale, Offset.Zero)
+                                                            }) { drawPath(glyphPath, color = ink) }
+                                                        }
                                                     }
                                                     curX += adv
                                                 }
@@ -415,17 +460,113 @@ fun TypeLabScreen(
                                                     baselineY += lineH
                                                 }
                                                 sg.glyph?.let { g ->
-                                                    val cached = vm.pathCache.get(g.id, vm.revision, g, project)
-                                                    withTransform({
-                                                        translate(curX + (sg.xOffset * scale).toFloat(), baselineY - (sg.yOffset * scale).toFloat())
-                                                        scale(scale, -scale, Offset.Zero)
-                                                    }) { drawPath(cached.path, color = ink) }
+                                                    val glyphPath = if (hasVariableAxes) interpolatedPaths[g.id]
+                                                    else vm.pathCache.get(g.id, vm.revision, g, previewProject).path
+                                                    if (glyphPath != null) {
+                                                        withTransform({
+                                                            translate(curX + (sg.xOffset * scale).toFloat(), baselineY - (sg.yOffset * scale).toFloat())
+                                                            scale(scale, -scale, Offset.Zero)
+                                                        }) { drawPath(glyphPath, color = ink) }
+                                                    }
                                                 }
                                                 curX += adv
                                             }
                                             baselineY += lineH
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val variableAxesPanel: @Composable () -> Unit = {
+        if (hasVariableAxes) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showAxisSliders = !showAxisSliders }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "Axes",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            project.axes.forEach { ax ->
+                                val v = roundedAxisLocation[ax.tag] ?: ax.default
+                                val vLabel = if (abs(v - v.roundToInt()) < 1e-4) v.roundToInt().toString()
+                                else String.format(Locale.US, "%.1f", v)
+                                StudioToneBadge(
+                                    text = "${ax.tag} $vLabel",
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = if (showAxisSliders) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = if (showAxisSliders) "Collapse axes" else "Expand axes",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = showAxisSliders,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            project.axes.forEach { ax ->
+                                val cur = (axisCoords[ax.tag] ?: ax.default).toFloat()
+                                val minF = ax.min.toFloat()
+                                val maxF = if (ax.max.toFloat() > minF) ax.max.toFloat() else minF + 1f
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        ax.tag,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.width(34.dp)
+                                    )
+                                    Slider(
+                                        value = cur.coerceIn(minF, maxF),
+                                        onValueChange = { next ->
+                                            axisCoords = axisCoords + (ax.tag to next.toDouble())
+                                        },
+                                        valueRange = minF..maxF,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        cur.roundToInt().toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.width(34.dp)
+                                    )
                                 }
                             }
                         }
@@ -551,6 +692,8 @@ fun TypeLabScreen(
                                     outlined = extendedActiveCount == 0
                                 )
                             }
+
+                            variableAxesPanel()
 
                             stage(Modifier.fillMaxWidth().weight(1f))
                         }
@@ -845,6 +988,8 @@ fun TypeLabScreen(
                             }
                         }
                     }
+
+                    variableAxesPanel()
 
                     stage(Modifier.fillMaxWidth().weight(1f))
 

@@ -13,7 +13,12 @@ An Android font editor for building and editing OpenType fonts. Works with **Gly
 - Negative advance widths for spacing and combining marks
 - Searchable Unicode blocks (including PUA) and custom hex ranges
 - Editable visual builders for ligatures, contextual rules, anchors, kerning, and custom classes, plus an optional raw `.fea` editor
-- Import and export `.ttf`, `.otf`, `.woff`, and `.gs2` files (including large fonts)
+- Import and export `.ttf`, `.otf`, `.woff`, `.woff2`, `.ufo` (`.zip`), `.glyphs`, `.svg`, and `.gs2` files (including large fonts)
+- Full font info metadata editor, optional auto-hinting (`gasp` / blue zones / stem analysis), and named local snapshots with compare and restore
+- Multiple masters and variable font axes (`fvar`, `avar`, `HVAR`, `gvar`) with point-compatibility checks/fixes, live axis preview sliders, and static instance export
+- Color font palettes (`COLR` v0 / `CPAL`) with per-shape color swatches on canvas
+- Overshoot shading, curvature comb overlay, draggable H/V/italic custom guides with snapping, inline path segment length/angle labels, and `⋮` toggles for ruler and direction arrows
+- Multi-select batch tools in Glyphs for transform, outline cleanup, metrics/auto-space, and anchor-aligned composites
 - Type Lab with `Proof`, `Kern` (draggable strip with Class vs. Exception toggle), and `Waterfall` (12–144 pt with PNG/PDF export), plus OpenType feature toggles (`liga`, `dlig`, `calt`, `kern`, `mark`, `mkmk`, `curs`, `vert`, `ss01–ss20`, `cv01–cv99`) and lookup trace
 - Adaptive portrait and multi-pane landscape layouts, animations, and an interactive in-app guide
 - Material You dynamic colors, plus Cobalt, Paper, and OLED themes

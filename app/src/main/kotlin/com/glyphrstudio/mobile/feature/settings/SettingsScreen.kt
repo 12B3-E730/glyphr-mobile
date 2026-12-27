@@ -3,10 +3,13 @@ package com.glyphrstudio.mobile.feature.settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -43,6 +46,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -153,6 +158,33 @@ fun SettingsScreen(
     val saveWoffLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("font/woff")
     ) { uri -> if (uri != null) vm.exportFontToUri(context, uri, "woff") }
+
+    val saveWoff2Launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("font/woff2")
+    ) { uri -> if (uri != null) vm.exportFontToUri(context, uri, "woff2") }
+
+    val saveUfoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri -> if (uri != null) vm.exportFontToUri(context, uri, "ufo") }
+
+    val saveGlyphsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri -> if (uri != null) vm.exportFontToUri(context, uri, "glyphs") }
+
+    val saveVariableTtfLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("font/ttf")
+    ) { uri -> if (uri != null) vm.exportVariableFontToUri(context, uri) }
+
+    var pendingStaticInstance by remember { mutableStateOf<Pair<Map<String, Double>, String>?>(null) }
+    val saveStaticInstanceLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("font/ttf")
+    ) { uri ->
+        val pending = pendingStaticInstance
+        pendingStaticInstance = null
+        if (uri != null && pending != null) {
+            vm.exportStaticInstanceToUri(context, uri, pending.first, pending.second)
+        }
+    }
 
     val saveGs2Launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -369,17 +401,36 @@ fun SettingsScreen(
                                         project = project,
                                         onOpenBlockPicker = { showBlockPicker = true }
                                     )
-                                    FontSettingsCategory.FONT -> FontInfoCard(vm = vm, project = project)
-                                    FontSettingsCategory.EXPORT -> ExportCard(
-                                        vm = vm,
-                                        project = project,
-                                        isDark = isDark,
-                                        onSaveTtf = { saveTtfLauncher.launch("$it.ttf") },
-                                        onSaveOtf = { saveOtfLauncher.launch("$it.otf") },
-                                        onSaveWoff = { saveWoffLauncher.launch("$it.woff") },
-                                        onShareTtf = { vm.exportAndShareFont(context, "ttf") },
-                                        onSaveGs2 = { saveGs2Launcher.launch("$it.gs2") }
-                                    )
+                                    FontSettingsCategory.FONT -> {
+                                        FontInfoCard(vm = vm, project = project)
+                                        PaletteCard(vm = vm, project = project)
+                                        MastersAndAxesCard(
+                                            vm = vm,
+                                            project = project,
+                                            onExportVariableTtf = { saveVariableTtfLauncher.launch("$it.ttf") },
+                                            onExportStaticInstance = { fileBase, location, instName ->
+                                                pendingStaticInstance = location to instName
+                                                saveStaticInstanceLauncher.launch("$fileBase.ttf")
+                                            }
+                                        )
+                                    }
+                                    FontSettingsCategory.EXPORT -> {
+                                        ExportCard(
+                                            vm = vm,
+                                            project = project,
+                                            isDark = isDark,
+                                            onSaveTtf = { saveTtfLauncher.launch("$it.ttf") },
+                                            onSaveOtf = { saveOtfLauncher.launch("$it.otf") },
+                                            onSaveWoff = { saveWoffLauncher.launch("$it.woff") },
+                                            onSaveWoff2 = { saveWoff2Launcher.launch("$it.woff2") },
+                                            onSaveUfo = { saveUfoLauncher.launch("$it.ufo.zip") },
+                                            onSaveGlyphs = { saveGlyphsLauncher.launch("$it.glyphs") },
+                                            onSaveVariableTtf = { saveVariableTtfLauncher.launch("$it-VF.ttf") },
+                                            onShareTtf = { vm.exportAndShareFont(context, "ttf") },
+                                            onSaveGs2 = { saveGs2Launcher.launch("$it.gs2") }
+                                        )
+                                        SnapshotsCard(vm = vm, project = project)
+                                    }
                                     FontSettingsCategory.ALL -> {
                                         MetricsCard(
                                             vm = vm,
@@ -393,6 +444,16 @@ fun SettingsScreen(
                                             onOpenBlockPicker = { showBlockPicker = true }
                                         )
                                         FontInfoCard(vm = vm, project = project)
+                                        PaletteCard(vm = vm, project = project)
+                                        MastersAndAxesCard(
+                                            vm = vm,
+                                            project = project,
+                                            onExportVariableTtf = { saveVariableTtfLauncher.launch("$it.ttf") },
+                                            onExportStaticInstance = { fileBase, location, instName ->
+                                                pendingStaticInstance = location to instName
+                                                saveStaticInstanceLauncher.launch("$fileBase.ttf")
+                                            }
+                                        )
                                         ExportCard(
                                             vm = vm,
                                             project = project,
@@ -400,9 +461,14 @@ fun SettingsScreen(
                                             onSaveTtf = { saveTtfLauncher.launch("$it.ttf") },
                                             onSaveOtf = { saveOtfLauncher.launch("$it.otf") },
                                             onSaveWoff = { saveWoffLauncher.launch("$it.woff") },
+                                            onSaveWoff2 = { saveWoff2Launcher.launch("$it.woff2") },
+                                            onSaveUfo = { saveUfoLauncher.launch("$it.ufo.zip") },
+                                            onSaveGlyphs = { saveGlyphsLauncher.launch("$it.glyphs") },
+                                            onSaveVariableTtf = { saveVariableTtfLauncher.launch("$it-VF.ttf") },
                                             onShareTtf = { vm.exportAndShareFont(context, "ttf") },
                                             onSaveGs2 = { saveGs2Launcher.launch("$it.gs2") }
                                         )
+                                        SnapshotsCard(vm = vm, project = project)
                                     }
                                 }
                             }
@@ -474,6 +540,18 @@ fun SettingsScreen(
                         )
                     }
                     item { FontInfoCard(vm = vm, project = project) }
+                    item { PaletteCard(vm = vm, project = project) }
+                    item {
+                        MastersAndAxesCard(
+                            vm = vm,
+                            project = project,
+                            onExportVariableTtf = { saveVariableTtfLauncher.launch("$it.ttf") },
+                            onExportStaticInstance = { fileBase, location, instName ->
+                                pendingStaticInstance = location to instName
+                                saveStaticInstanceLauncher.launch("$fileBase.ttf")
+                            }
+                        )
+                    }
                     item {
                         ExportCard(
                             vm = vm,
@@ -482,10 +560,15 @@ fun SettingsScreen(
                             onSaveTtf = { saveTtfLauncher.launch("$it.ttf") },
                             onSaveOtf = { saveOtfLauncher.launch("$it.otf") },
                             onSaveWoff = { saveWoffLauncher.launch("$it.woff") },
+                            onSaveWoff2 = { saveWoff2Launcher.launch("$it.woff2") },
+                            onSaveUfo = { saveUfoLauncher.launch("$it.ufo.zip") },
+                            onSaveGlyphs = { saveGlyphsLauncher.launch("$it.glyphs") },
+                            onSaveVariableTtf = { saveVariableTtfLauncher.launch("$it-VF.ttf") },
                             onShareTtf = { vm.exportAndShareFont(context, "ttf") },
                             onSaveGs2 = { saveGs2Launcher.launch("$it.gs2") }
                         )
                     }
+                    item { SnapshotsCard(vm = vm, project = project) }
                 }
                 item { Spacer(Modifier.height(24.dp)) }
             }
@@ -737,7 +820,7 @@ private fun AboutCard(vm: StudioViewModel) {
         ) {
             Text("About", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(
-                "Glyphr Mobile v0.5.2",
+                "Glyphr Mobile v0.5.3",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface
@@ -1142,6 +1225,27 @@ private fun FontInfoCard(
     var familyDraft by remember(projectId, project.settings.font.family) {
         mutableStateOf(project.settings.font.family)
     }
+    val font = project.settings.font
+    var showMoreInfo by remember { mutableStateOf(false) }
+    var styleDraft by remember(projectId, font.style) { mutableStateOf(font.style) }
+    var versionDraft by remember(projectId, font.version) { mutableStateOf(font.version) }
+    var weightDraft by remember(projectId, font.weight) { mutableStateOf(font.weight.toString()) }
+    var italicAngleDraft by remember(projectId, font.italicAngle) { mutableStateOf(font.italicAngle.toString()) }
+    var overshootDraft by remember(projectId, font.overshoot) { mutableStateOf(font.overshoot.toString()) }
+    var panoseDraft by remember(projectId, font.panose) { mutableStateOf(font.panose) }
+    var designerDraft by remember(projectId, font.designer) { mutableStateOf(font.designer) }
+    var licenseDraft by remember(projectId, font.license) { mutableStateOf(font.license) }
+    var descriptionDraft by remember(projectId, font.description) { mutableStateOf(font.description) }
+    val detailsDirty = styleDraft != font.style ||
+        versionDraft != font.version ||
+        weightDraft != font.weight.toString() ||
+        italicAngleDraft != font.italicAngle.toString() ||
+        overshootDraft != font.overshoot.toString() ||
+        panoseDraft != font.panose ||
+        designerDraft != font.designer ||
+        licenseDraft != font.license ||
+        descriptionDraft != font.description
+
     val directions = WritingDirection.entries
     val completedCount = vm.completedTutorialChapters.size.coerceIn(0, TOTAL_TUTORIAL_CHAPTERS)
 
@@ -1253,6 +1357,164 @@ private fun FontInfoCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
 
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { showMoreInfo = !showMoreInfo }
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "More font info",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Icon(
+                    imageVector = if (showMoreInfo) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = if (showMoreInfo) "Collapse font info" else "Expand font info",
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = showMoreInfo,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = styleDraft,
+                            onValueChange = { styleDraft = it },
+                            label = { Text("Style") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = versionDraft,
+                            onValueChange = { versionDraft = it },
+                            label = { Text("Version") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = weightDraft,
+                            onValueChange = { weightDraft = it },
+                            label = { Text("Weight (100–900)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = italicAngleDraft,
+                            onValueChange = { italicAngleDraft = it },
+                            label = { Text("Italic angle") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = overshootDraft,
+                            onValueChange = { overshootDraft = it },
+                            label = { Text("Overshoot") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = panoseDraft,
+                            onValueChange = { panoseDraft = it },
+                            label = { Text("PANOSE") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = designerDraft,
+                        onValueChange = { designerDraft = it },
+                        label = { Text("Designer") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = licenseDraft,
+                        onValueChange = { licenseDraft = it },
+                        label = { Text("License") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = descriptionDraft,
+                        onValueChange = { descriptionDraft = it },
+                        label = { Text("Description") },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (detailsDirty) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = {
+                                styleDraft = font.style
+                                versionDraft = font.version
+                                weightDraft = font.weight.toString()
+                                italicAngleDraft = font.italicAngle.toString()
+                                overshootDraft = font.overshoot.toString()
+                                panoseDraft = font.panose
+                                designerDraft = font.designer
+                                licenseDraft = font.license
+                                descriptionDraft = font.description
+                            }) { Text("Reset") }
+                            Spacer(Modifier.width(6.dp))
+                            Button(
+                                onClick = {
+                                    vm.updateProject { p ->
+                                        val f = p.settings.font
+                                        p.copy(
+                                            settings = p.settings.copy(
+                                                font = f.copy(
+                                                    style = styleDraft.trim().ifBlank { f.style },
+                                                    version = versionDraft.trim().ifBlank { f.version },
+                                                    weight = weightDraft.trim().toIntOrNull()?.coerceIn(100, 900) ?: f.weight,
+                                                    italicAngle = italicAngleDraft.trim().toDoubleOrNull()?.coerceIn(-90.0, 90.0) ?: f.italicAngle,
+                                                    overshoot = overshootDraft.trim().toIntOrNull()?.coerceIn(0, f.upm.coerceAtLeast(16)) ?: f.overshoot,
+                                                    panose = panoseDraft.trim().ifBlank { f.panose },
+                                                    designer = designerDraft.trim(),
+                                                    license = licenseDraft.trim(),
+                                                    description = descriptionDraft.trim()
+                                                )
+                                            )
+                                        )
+                                    }
+                                },
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                            ) { Text("Save details") }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+
+            Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -1287,6 +1549,10 @@ private fun ExportCard(
     onSaveTtf: (String) -> Unit,
     onSaveOtf: (String) -> Unit,
     onSaveWoff: (String) -> Unit,
+    onSaveWoff2: (String) -> Unit,
+    onSaveUfo: (String) -> Unit,
+    onSaveGlyphs: (String) -> Unit,
+    onSaveVariableTtf: (String) -> Unit,
     onShareTtf: () -> Unit,
     onSaveGs2: (String) -> Unit
 ) {
@@ -1387,7 +1653,45 @@ private fun ExportCard(
                     }
                 )
             }
+            val autoHint = project.settings.app.exportAutoHint
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                    .clickable {
+                        vm.updateProject {
+                            it.copy(
+                                settings = it.settings.copy(
+                                    app = it.settings.app.copy(exportAutoHint = !autoHint)
+                                )
+                            )
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Auto-hint on export",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = autoHint,
+                    onCheckedChange = { v ->
+                        vm.updateProject {
+                            it.copy(
+                                settings = it.settings.copy(
+                                    app = it.settings.app.copy(exportAutoHint = v)
+                                )
+                            )
+                        }
+                    }
+                )
+            }
             val baseFile = font.family.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Font" }
+            val canExportVariable = project.axes.isNotEmpty() && project.masters.size >= 2
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { onSaveTtf(baseFile) },
@@ -1407,6 +1711,34 @@ private fun ExportCard(
                     shape = RoundedCornerShape(50),
                     modifier = Modifier.weight(1f)
                 ) { Text("WOFF") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onSaveWoff2(baseFile) },
+                    enabled = !vm.isExporting,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.weight(1f)
+                ) { Text("WOFF2", maxLines = 1) }
+                Button(
+                    onClick = { onSaveUfo(baseFile) },
+                    enabled = !vm.isExporting,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.weight(1f)
+                ) { Text("UFO (.zip)", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                Button(
+                    onClick = { onSaveGlyphs(baseFile) },
+                    enabled = !vm.isExporting,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.weight(1f)
+                ) { Text(".glyphs", maxLines = 1) }
+            }
+            if (canExportVariable) {
+                Button(
+                    onClick = { onSaveVariableTtf(baseFile) },
+                    enabled = !vm.isExporting,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Variable TTF") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(

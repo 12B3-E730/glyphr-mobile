@@ -13,8 +13,8 @@ android {
         applicationId = "com.glyphrstudio.mobile.native"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.5.2"
+        versionCode = 5
+        versionName = "0.5.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

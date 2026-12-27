@@ -36,6 +36,23 @@ data class ProjectSummary(
     val file: File
 )
 
+data class SnapshotInfo(
+    val fileName: String,
+    val name: String,
+    val timestampMs: Long,
+    val drawnCount: Int,
+    val byteSize: Long
+)
+
+@Serializable
+private data class SnapshotMeta(
+    val fileName: String,
+    val name: String,
+    val timestampMs: Long,
+    val drawnCount: Int,
+    val byteSize: Long
+)
+
 /**
  * Crash-proof atomic .gs2 file repository with a lightweight metadata index
  * so Home screen loading doesn't re-parse megabytes of glyph paths.
@@ -200,11 +217,177 @@ class ProjectRepository(private val context: Context) {
         ioMutex.withLock {
             val safeId = sanitizeId(id)
             val ok = File(projectsDir, "$safeId.gs2").delete()
+            val snapDir = snapshotsDirFor(safeId)
+            if (snapDir.exists()) snapDir.deleteRecursively()
             val index = readIndex()
             if (index.remove(safeId) != null) writeIndex(index)
             ok
         }
     }
+
+    private fun snapshotsDirFor(projectId: String): File =
+        File(projectsDir, "${sanitizeId(projectId)}_snapshots")
+
+    private fun isSafeSnapshotFileName(fileName: String): Boolean =
+        fileName.isNotEmpty() &&
+            fileName == File(fileName).name &&
+            fileName.endsWith(".gs2") &&
+            !fileName.contains('/') &&
+            !fileName.contains('\\') &&
+            !fileName.contains("..")
+
+    private fun readSnapshotMeta(dir: File): MutableMap<String, SnapshotMeta> {
+        val metaFile = File(dir, "_meta.json")
+        if (!metaFile.exists()) return mutableMapOf()
+        return runCatching {
+            val list = indexCodec.decodeFromString<List<SnapshotMeta>>(metaFile.readText(Charsets.UTF_8))
+            list.associateBy { it.fileName }.toMutableMap()
+        }.getOrDefault(mutableMapOf())
+    }
+
+    private fun writeSnapshotMeta(dir: File, map: Map<String, SnapshotMeta>) {
+        val metaFile = File(dir, "_meta.json")
+        val tmp = File(dir, "_meta_${UUID.randomUUID()}.json.tmp")
+        runCatching {
+            tmp.writeText(indexCodec.encodeToString(map.values.toList()), Charsets.UTF_8)
+            if (!tmp.renameTo(metaFile)) {
+                tmp.copyTo(metaFile, overwrite = true)
+            }
+        }.onFailure {
+            Log.w("ProjectRepository", "Failed to write snapshot metadata", it)
+        }
+        tmp.delete()
+    }
+
+    suspend fun saveSnapshot(
+        projectId: String,
+        name: String,
+        project: GlyphrProject
+    ): SnapshotInfo = withContext(Dispatchers.IO + NonCancellable) {
+        ioMutex.withLock {
+            val dir = snapshotsDirFor(projectId).apply { mkdirs() }
+            val ts = System.currentTimeMillis()
+            val displayName = name.trim().ifBlank { "Snapshot" }
+            val slug = displayName
+                .lowercase()
+                .replace(Regex("[^a-z0-9]+"), "_")
+                .trim('_')
+                .take(40)
+                .ifBlank { "snapshot" }
+            var fileName = "${ts}_${slug}.gs2"
+            var target = File(dir, fileName)
+            var suffix = 2
+            while (target.exists()) {
+                fileName = "${ts}_${slug}_$suffix.gs2"
+                target = File(dir, fileName)
+                suffix++
+            }
+            val tmp = File(dir, "${fileName}_${UUID.randomUUID()}.tmp")
+            val bytes = Gs2Json.encode(project).toByteArray(Charsets.UTF_8)
+            try {
+                FileOutputStream(tmp).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                    out.fd.sync()
+                }
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                }
+            } finally {
+                tmp.delete()
+            }
+            val meta = SnapshotMeta(
+                fileName = fileName,
+                name = displayName,
+                timestampMs = ts,
+                drawnCount = project.totalDrawnGlyphs,
+                byteSize = target.length()
+            )
+            val allMeta = readSnapshotMeta(dir)
+            allMeta[fileName] = meta
+            writeSnapshotMeta(dir, allMeta)
+            SnapshotInfo(
+                fileName = meta.fileName,
+                name = meta.name,
+                timestampMs = meta.timestampMs,
+                drawnCount = meta.drawnCount,
+                byteSize = meta.byteSize
+            )
+        }
+    }
+
+    suspend fun listSnapshots(projectId: String): List<SnapshotInfo> = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val dir = snapshotsDirFor(projectId)
+            if (!dir.exists() || !dir.isDirectory) return@withLock emptyList()
+            val metaMap = readSnapshotMeta(dir)
+            var dirty = false
+            val files = dir.listFiles { f -> f.isFile && f.extension == "gs2" }.orEmpty()
+            val liveNames = mutableSetOf<String>()
+            val result = files.mapNotNull { file ->
+                val fName = file.name
+                liveNames += fName
+                val size = file.length()
+                val cached = metaMap[fName]
+                if (cached != null && cached.byteSize == size) {
+                    SnapshotInfo(
+                        fileName = cached.fileName,
+                        name = cached.name,
+                        timestampMs = cached.timestampMs,
+                        drawnCount = cached.drawnCount,
+                        byteSize = size
+                    )
+                } else {
+                    val base = file.nameWithoutExtension
+                    val tsPrefix = base.substringBefore('_').toLongOrNull() ?: file.lastModified()
+                    val fallbackName = base.substringAfter('_', base).replace('_', ' ').ifBlank { "Snapshot" }
+                    val drawn = runCatching {
+                        Gs2Json.decode(file.readText(Charsets.UTF_8)).totalDrawnGlyphs
+                    }.getOrDefault(0)
+                    val entry = SnapshotMeta(
+                        fileName = fName,
+                        name = cached?.name ?: fallbackName,
+                        timestampMs = cached?.timestampMs ?: tsPrefix,
+                        drawnCount = drawn,
+                        byteSize = size
+                    )
+                    metaMap[fName] = entry
+                    dirty = true
+                    SnapshotInfo(entry.fileName, entry.name, entry.timestampMs, entry.drawnCount, entry.byteSize)
+                }
+            }.sortedByDescending { it.timestampMs }
+            if (metaMap.keys.retainAll(liveNames)) dirty = true
+            if (dirty) writeSnapshotMeta(dir, metaMap)
+            result
+        }
+    }
+
+    suspend fun loadSnapshot(projectId: String, fileName: String): GlyphrProject? = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            if (!isSafeSnapshotFileName(fileName)) return@withLock null
+            val dir = snapshotsDirFor(projectId)
+            val file = File(dir, fileName)
+            if (!file.exists() || !file.isFile) return@withLock null
+            runCatching { Gs2Json.decode(file.readText(Charsets.UTF_8)) }
+                .onFailure { Log.w("ProjectRepository", "Failed to load snapshot $fileName", it) }
+                .getOrNull()
+        }
+    }
+
+    suspend fun deleteSnapshot(projectId: String, fileName: String): Boolean =
+        withContext(Dispatchers.IO + NonCancellable) {
+            ioMutex.withLock {
+                if (!isSafeSnapshotFileName(fileName)) return@withLock false
+                val dir = snapshotsDirFor(projectId)
+                val file = File(dir, fileName)
+                val deleted = file.delete()
+                if (dir.exists()) {
+                    val metaMap = readSnapshotMeta(dir)
+                    if (metaMap.remove(fileName) != null) writeSnapshotMeta(dir, metaMap)
+                }
+                deleted
+            }
+        }
 
     suspend fun renameProject(id: String, newName: String): GlyphrProject? =
         withContext(Dispatchers.IO + NonCancellable) {

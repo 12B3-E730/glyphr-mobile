@@ -3,12 +3,16 @@ package com.glyphrstudio.mobile.fontio
 import com.glyphrstudio.mobile.core.geometry.BooleanOps
 import com.glyphrstudio.mobile.core.geometry.ShapeOps
 import com.glyphrstudio.mobile.core.geometry.ShapeResolver
+import com.glyphrstudio.mobile.core.hinting.analyze as analyzeHinting
+import com.glyphrstudio.mobile.core.model.ComponentInstanceData
 import com.glyphrstudio.mobile.core.model.GlyphData
+import com.glyphrstudio.mobile.core.model.GlyphShapeData
 import com.glyphrstudio.mobile.core.model.GlyphrProject
 import com.glyphrstudio.mobile.core.model.PathData
 import com.glyphrstudio.mobile.core.opentype.CompiledGlyph
 import com.glyphrstudio.mobile.core.opentype.CompiledOpenType
 import com.glyphrstudio.mobile.core.opentype.OpenTypeCompiler
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
@@ -30,11 +34,13 @@ object Gs2ToFontFlux {
 
     fun uniqueGlyphName(cp: Int): String = OpenTypeCompiler.canonicalGlyphNameForCodePoint(cp)
 
-    fun compileProject(project: GlyphrProject, format: String = "ttf"): CompiledOpenType =
-        OpenTypeCompiler.compile(project, format)
+    fun compileProject(project: GlyphrProject, format: String = "ttf"): CompiledOpenType {
+        val engineFmt = if (format.equals("woff2", ignoreCase = true)) "ttf" else format
+        return OpenTypeCompiler.compile(project, engineFmt)
+    }
 
     fun buildSpecJson(project: GlyphrProject, format: String = "ttf"): String {
-        val compiled = OpenTypeCompiler.compile(project, format)
+        val compiled = compileProject(project, format)
         return buildSpecJson(project, compiled, format)
     }
 
@@ -45,7 +51,12 @@ object Gs2ToFontFlux {
     ): String {
         val font = project.settings.font
         val upm = font.upm.coerceIn(16, 16384)
-        val normalizedFmt = format.lowercase().takeIf { it in setOf("ttf", "otf", "cff", "woff") } ?: "ttf"
+        val rawFmt = format.lowercase()
+        val normalizedFmt = when (rawFmt) {
+            "woff2" -> "ttf"
+            "ttf", "otf", "cff", "woff" -> rawFmt
+            else -> "ttf"
+        }
         val family = font.family.ifBlank { "GlyphrMobile" }
         val style = font.style.ifBlank { "Regular" }
         val psName = (family + "-" + style)
@@ -54,9 +65,64 @@ object Gs2ToFontFlux {
             .ifBlank { "GlyphrMobile-Regular" }
             .take(63)
 
+        val usedNames = compiled.glyphs.mapTo(mutableSetOf()) { it.name }
+        val extraLayerGlyphs = mutableListOf<JsonObject>()
+        val colorGlyphEntries = mutableListOf<JsonObject>()
+
+        if (project.palette.isNotEmpty()) {
+            for (cg in compiled.glyphs) {
+                if (cg.name == ".notdef") continue
+                val gd = cg.glyphData ?: continue
+                val hasColorShape = gd.shapes.any { shape ->
+                    val idx = shapeColorIndex(shape)
+                    idx != null && idx in project.palette.indices
+                }
+                if (!hasColorShape) continue
+                val layerSpecs = buildJsonArray {
+                    for ((shapeIdx, shape) in gd.shapes.withIndex()) {
+                        val rawIdx = shapeColorIndex(shape)
+                        val paletteIdx = when {
+                            rawIdx == null -> 0xFFFF
+                            rawIdx in project.palette.indices -> rawIdx
+                            else -> continue
+                        }
+                        val resolved = ShapeResolver.resolvePaths(gd.copy(shapes = listOf(shape)), project)
+                        val contoursJson = buildContoursJson(resolved, project, normalizedFmt, upm, font.capHeight, isNotdef = false)
+                        if (contoursJson.isEmpty()) continue
+                        val baseName = ".cl_${cg.id}_$shapeIdx"
+                        var layerName = baseName
+                        var dup = 1
+                        while (!usedNames.add(layerName)) {
+                            layerName = "${baseName}_$dup"
+                            dup++
+                        }
+                        extraLayerGlyphs += buildJsonObject {
+                            put("name", layerName)
+                            put("advanceWidth", cg.hmtxAdvanceWidth)
+                            put("contours", contoursJson)
+                        }
+                        add(buildJsonObject {
+                            put("glyph", layerName)
+                            put("paletteIndex", paletteIdx)
+                        })
+                    }
+                }
+                if (layerSpecs.isNotEmpty()) {
+                    colorGlyphEntries += buildJsonObject {
+                        put("name", cg.name)
+                        put("layers", layerSpecs)
+                    }
+                }
+            }
+        }
+
         val glyphsArr = buildJsonArray {
             for (cg in compiled.glyphs) {
                 add(buildGlyphJson(cg, project, normalizedFmt, upm, font.capHeight))
+            }
+            // Append companion layer glyphs after compiled.glyphs so .notdef stays at index 0 and GIDs remain unchanged.
+            for (lg in extraLayerGlyphs) {
+                add(lg)
             }
         }
 
@@ -77,8 +143,45 @@ object Gs2ToFontFlux {
             put("capHeight", font.capHeight)
             put("xHeight", font.xHeight)
             put("lineGap", font.lineGap)
+            if (font.version.isNotBlank()) put("version", font.version)
+            put("weightClass", font.weight.coerceIn(1, 1000))
+            if (font.italicAngle.isFinite()) put("italicAngle", font.italicAngle)
+            if (font.description.isNotBlank()) put("description", font.description)
+            if (font.panose.isNotBlank()) put("panose", font.panose)
+            if (font.designer.isNotBlank()) put("designer", font.designer)
+            if (font.license.isNotBlank()) put("license", font.license)
             put("format", normalizedFmt)
             put("hasVertical", compiled.hasVertical)
+            if (project.settings.app.exportAutoHint) {
+                val hintProfile = analyzeHinting(project)
+                put("hinting", buildJsonObject {
+                    put("gasp", buildJsonArray {
+                        for (range in hintProfile.gaspRanges) {
+                            add(buildJsonObject {
+                                put("maxPPEM", range.maxPPEM)
+                                put("behavior", range.behavior)
+                            })
+                        }
+                    })
+                    put("blueValues", buildJsonArray {
+                        for (v in hintProfile.blueValues) add(v)
+                    })
+                    hintProfile.stdHW?.let { put("stdHW", it) }
+                    hintProfile.stdVW?.let { put("stdVW", it) }
+                })
+            }
+            if (project.palette.isNotEmpty()) {
+                put("palettes", buildJsonArray {
+                    add(buildJsonArray {
+                        for (hex in project.palette) add(hex)
+                    })
+                })
+                if (colorGlyphEntries.isNotEmpty()) {
+                    put("colorGlyphs", buildJsonArray {
+                        for (entry in colorGlyphEntries) add(entry)
+                    })
+                }
+            }
             put("glyphs", glyphsArr)
             put("substitutions", buildJsonArray {})
             put("kerning", buildJsonArray {})
@@ -95,6 +198,11 @@ object Gs2ToFontFlux {
             })
         }
         return root.toString()
+    }
+
+    private fun shapeColorIndex(shape: GlyphShapeData): Int? = when (shape) {
+        is PathData -> shape.colorIndex
+        is ComponentInstanceData -> shape.colorIndex
     }
 
     private fun buildGlyphJson(
@@ -117,6 +225,17 @@ object Gs2ToFontFlux {
         val resolvedPaths: List<PathData> = cg.glyphData?.let { gd ->
             ShapeResolver.resolvePaths(gd, project)
         }.orEmpty()
+        put("contours", buildContoursJson(resolvedPaths, project, format, upm, capH, isNotdef = cg.name == ".notdef"))
+    }
+
+    private fun buildContoursJson(
+        resolvedPaths: List<PathData>,
+        project: GlyphrProject,
+        format: String,
+        upm: Int,
+        capH: Int,
+        isNotdef: Boolean
+    ): JsonArray {
         val (closedPaths, openPaths) = resolvedPaths.partition { it.isClosed }
         val mergedClosed = if (project.settings.app.exportRemoveOverlap && closedPaths.size >= 2) {
             val unioned = runCatching { BooleanOps.union(closedPaths) }.getOrElse { closedPaths }
@@ -126,7 +245,7 @@ object Gs2ToFontFlux {
         }
         val normalizedPaths = ShapeOps.normalizeWindingForFormat(mergedClosed, format) + openPaths
 
-        put("contours", buildJsonArray {
+        return buildJsonArray {
             var emitted = false
             for (path in normalizedPaths) {
                 val pts = path.pathPoints
@@ -166,7 +285,7 @@ object Gs2ToFontFlux {
                     }
                 })
             }
-            if (!emitted && cg.name == ".notdef") {
+            if (!emitted && isNotdef) {
                 val x0 = (upm * 0.05).roundToInt().coerceAtLeast(1)
                 val x1 = (upm * 0.45).roundToInt().coerceAtLeast(x0 + 4)
                 val h = capH.coerceIn((upm * 0.3).roundToInt().coerceAtLeast(8), upm)
@@ -185,7 +304,7 @@ object Gs2ToFontFlux {
                     add(buildJsonObject { put("type", "L"); put("x", corners[0].first); put("y", corners[0].second) })
                 })
             }
-        })
+        }
     }
 
     /** Convenience helper computing signed polygon area tolerance check for tests. */

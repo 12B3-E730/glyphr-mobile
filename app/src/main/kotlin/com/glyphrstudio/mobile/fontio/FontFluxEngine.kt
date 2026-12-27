@@ -288,7 +288,8 @@ object FontFluxEngine {
                     isolate.evaluateJavaScriptAsync(POLYFILLS_JS).await()
                     isolate.evaluateJavaScriptAsync(bundleJs).await()
                     loadBytesIntoIsolate(sandbox!!, isolate, "specBytes", specJson.toByteArray(Charsets.UTF_8), "__gmSpecBytes")
-                    val escapedFmt = jsonStringLiteral(format)
+                    val normalizedFmt = if (format.equals("woff2", ignoreCase = true)) "ttf" else format.lowercase()
+                    val escapedFmt = jsonStringLiteral(normalizedFmt)
                     val compileScript = """
                         (function() {
                             try {
@@ -314,9 +315,33 @@ object FontFluxEngine {
                                 if (Number.isFinite(spec.capHeight)) font.info.capHeight = spec.capHeight;
                                 if (Number.isFinite(spec.xHeight)) font.info.xHeight = spec.xHeight;
                                 if (Number.isFinite(spec.lineGap)) font.info.lineGap = spec.lineGap;
+                                if (typeof spec.version === 'string' && spec.version.trim()) font.info.version = spec.version.trim();
+                                if (Number.isFinite(spec.weightClass)) font.info.weightClass = Math.max(1, Math.min(1000, Math.round(spec.weightClass)));
+                                if (Number.isFinite(spec.italicAngle)) font.info.italicAngle = spec.italicAngle;
+                                if (typeof spec.description === 'string' && spec.description.trim()) font.info.description = spec.description.trim();
+                                if (typeof spec.panose === 'string' && spec.panose.trim()) {
+                                    const cleanPanose = spec.panose.trim();
+                                    const panoseParts = cleanPanose.split(/[\s,]+/).map(Number);
+                                    if (panoseParts.length === 10 && panoseParts.every(Number.isFinite)) {
+                                        const ints = panoseParts.map(n => Math.max(0, Math.min(255, Math.round(n))));
+                                        font.info.panose = (typeof font.info.panose === 'string') ? cleanPanose : ints;
+                                    }
+                                } else if (Array.isArray(spec.panose) && spec.panose.length === 10 && spec.panose.every(Number.isFinite)) {
+                                    const ints = spec.panose.map(n => Math.max(0, Math.min(255, Math.round(n))));
+                                    font.info.panose = (typeof font.info.panose === 'string') ? ints.join(' ') : ints;
+                                }
+                                if (typeof spec.designer === 'string' && spec.designer.trim()) font.info.designer = spec.designer.trim();
+                                if (typeof spec.license === 'string' && spec.license.trim()) font.info.license = spec.license.trim();
+
+                                if (spec.hinting && Array.isArray(spec.hinting.gasp) && typeof font.setHinting === 'function') {
+                                    try {
+                                        font.setHinting({ gasp: spec.hinting.gasp });
+                                    } catch (_hintErr) {}
+                                }
 
                                 // Clear default [.notdef, space] so GIDs match OpenTypeCompiler exactly!
-                                const fmt = String($escapedFmt || 'ttf').toLowerCase();
+                                const rawFmt = String($escapedFmt || 'ttf').toLowerCase();
+                                const fmt = (rawFmt === 'woff2') ? 'ttf' : rawFmt;
                                 const rawGlyphs = Array.isArray(spec.glyphs) ? spec.glyphs : [];
                                 font._data.glyphs = rawGlyphs.map(function(g, idx) {
                                     const adv = Number.isFinite(g.advanceWidth) ? Math.max(0, Math.min(65535, Math.round(g.advanceWidth))) : 0;
@@ -370,6 +395,20 @@ object FontFluxEngine {
                                 } else {
                                     (spec.substitutions || []).forEach(s => font.addSubstitution(s));
                                     (spec.kerning || []).forEach(k => font.addKerning(k));
+                                }
+
+                                if (Array.isArray(spec.palettes) && spec.palettes.length > 0 &&
+                                    Array.isArray(spec.colorGlyphs) && spec.colorGlyphs.length > 0) {
+                                    try {
+                                        if (typeof font.addPalette === 'function') font.addPalette(spec.palettes[0]);
+                                        if (typeof font.addColorGlyph === 'function') {
+                                            for (const cg of spec.colorGlyphs) {
+                                                try {
+                                                    font.addColorGlyph(cg);
+                                                } catch (_cgErr) {}
+                                            }
+                                        }
+                                    } catch (_colorErr) {}
                                 }
 
                                 const buf = font.export({ format: fmt });

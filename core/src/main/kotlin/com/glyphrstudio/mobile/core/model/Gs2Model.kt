@@ -172,7 +172,10 @@ data class GlyphrProject(
     val components: Map<String, GlyphData> = emptyMap(),
     val kerning: Map<String, KernGroupData> = emptyMap(),
     val neography: NeographyData = NeographyData(),
-    val extras: Map<String, JsonElement> = emptyMap()
+    val extras: Map<String, JsonElement> = emptyMap(),
+    val axes: List<FontAxisData> = emptyList(),
+    val masters: List<FontMasterData> = emptyList(),
+    val palette: List<String> = emptyList()
 ) {
     fun getItem(id: String): GlyphData? = when {
         id.startsWith("glyph-") -> glyphs[id] ?: run {
@@ -287,7 +290,18 @@ data class AppSettings(
     val exportUneditedItems: Boolean = true,
     val exportRemoveOverlap: Boolean = true,
     val guides: GuideSettings = GuideSettings(),
-    val livePreviews: List<JsonObject> = emptyList()
+    val livePreviews: List<JsonObject> = emptyList(),
+    val exportAutoHint: Boolean = true
+)
+
+@Serializable
+data class CustomGuideData(
+    val id: String = "",
+    val axis: String = "h", // "h" horizontal | "v" vertical | "a" angled/italic
+    val position: Double = 0.0,
+    val angleDeg: Double = 0.0, // clockwise from vertical for "a" (matches italic slant)
+    val label: String = "",
+    val locked: Boolean = false
 )
 
 @Serializable
@@ -300,7 +314,11 @@ data class GuideSettings(
     val gridShow: Boolean = true,
     val gridTransparency: Int = 90,
     val gridDivisions: Int = 20,
-    val gridSnap: Boolean = true
+    val gridSnap: Boolean = true,
+    val showOvershoot: Boolean = true,
+    val showCurvatureComb: Boolean = false,
+    val curvatureCombScale: Double = 1.0,
+    val customGuides: List<CustomGuideData> = emptyList()
 )
 
 @Serializable
@@ -348,6 +366,34 @@ data class FontMeta(
 }
 
 @Serializable
+data class FontAxisData(
+    val tag: String = "wght",
+    val name: String = "Weight",
+    val min: Double = 100.0,
+    val default: Double = 400.0,
+    val max: Double = 900.0,
+    val hidden: Boolean = false
+)
+
+@Serializable
+data class FontMasterData(
+    val id: String = "master-regular",
+    val name: String = "Regular",
+    val location: Map<String, Double> = emptyMap(),
+    val ascent: Int? = null,
+    val descent: Int? = null,
+    val capHeight: Int? = null,
+    val xHeight: Int? = null
+)
+
+@Serializable
+data class GlyphLayerData(
+    val masterId: String = "",
+    val advanceWidth: Double = 500.0,
+    val shapes: List<@Serializable(with = GlyphShapeSerializer::class) GlyphShapeData> = emptyList()
+)
+
+@Serializable
 data class GlyphData(
     val id: String = "",
     val name: String = "",
@@ -366,7 +412,9 @@ data class GlyphData(
     val contextual: ContextualRuleData? = null,
     val positional: PositionalRuleData? = null,
     val lsbLink: String? = null,
-    val rsbLink: String? = null
+    val rsbLink: String? = null,
+    val customGuides: List<CustomGuideData> = emptyList(),
+    val layers: Map<String, GlyphLayerData> = emptyMap()
 ) {
     val effectiveGsubSlots: List<String>
         get() = gsubPattern.ifEmpty { gsub.map { "0x${it.toString(16).uppercase()}" } }
@@ -431,7 +479,8 @@ data class PathData(
     val winding: Int = 0,
     val visible: Boolean = true,
     val locked: Boolean = false,
-    val isClosed: Boolean = true
+    val isClosed: Boolean = true,
+    val colorIndex: Int? = null
 ) : GlyphShapeData
 
 @Serializable
@@ -457,7 +506,8 @@ data class ComponentInstanceData(
     val scaleX: Double = 1.0,
     val scaleY: Double = 1.0,
     val scaleAnchor: ScaleAnchor = ScaleAnchor.CENTER,
-    val keepStrokeWidth: Boolean = false
+    val keepStrokeWidth: Boolean = false,
+    val colorIndex: Int? = null
 ) : GlyphShapeData
 
 @Serializable
@@ -679,7 +729,10 @@ object Gs2Json {
         "positionalAlternatives",
         "components",
         "kerning",
-        "neography"
+        "neography",
+        "axes",
+        "masters",
+        "palette"
     )
 
     private fun sanitizeControlPoint(el: JsonElement?): JsonElement? {
